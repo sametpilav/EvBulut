@@ -39,7 +39,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             ninja-build cmake gcc g++ clang libclang-rt-18-dev pkg-config \
-            libssl-dev libzstd-dev libgtest-dev libgl1 libxkbcommon0
+            libssl-dev libzstd-dev libgtest-dev libdbus-1-3 libfontconfig1 libfreetype6 libgl1 libgl1-mesa-dev libopengl-dev libxkbcommon0 libxkbcommon-dev
           git clone --depth 1 --branch 1.8.2 https://github.com/BLAKE3-team/BLAKE3.git /tmp/blake3
           cmake -S /tmp/blake3/c -B /tmp/blake3/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON
           sudo cmake --build /tmp/blake3/build --target install --parallel $(nproc)

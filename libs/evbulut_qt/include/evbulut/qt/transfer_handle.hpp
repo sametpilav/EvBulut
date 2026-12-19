@@ -9,6 +9,10 @@
 
 namespace evbulut::qt {
 
+inline constexpr std::size_t kPeerIdPrefixBytes = 8U;
+
+[[nodiscard]] QString peerIdFromPublicKey(const SignPublicKey& publicKey);
+
 class TransferHandle : public QObject {
     Q_OBJECT
 public:
@@ -61,12 +65,15 @@ public:
                               QString verificationCode,
                               std::function<TransferHandle*(const QString& targetDir)> onAccept,
                               std::function<void()> onReject,
-                              QObject* parent = nullptr);
+                              QObject* parent = nullptr,
+                              SignPublicKey senderIdentityKey = {});
 
     [[nodiscard]] QString transferId() const noexcept { return transferId_; }
     [[nodiscard]] QString relativePath() const noexcept { return relativePath_; }
     [[nodiscard]] std::uint64_t totalBytes() const noexcept { return totalBytes_; }
     [[nodiscard]] QString verificationCode() const noexcept { return verificationCode_; }
+    [[nodiscard]] const SignPublicKey& senderIdentityKey() const noexcept { return senderIdentityKey_; }
+    [[nodiscard]] QString senderPeerId() const { return senderPeerId_; }
 
 public slots:
     TransferHandle* acceptToDirectory(const QString& targetDir);
@@ -77,6 +84,8 @@ private:
     QString relativePath_;
     std::uint64_t totalBytes_{0};
     QString verificationCode_;
+    SignPublicKey senderIdentityKey_{};
+    QString senderPeerId_{};
     std::function<TransferHandle*(const QString& targetDir)> onAccept_;
     std::function<void()> onReject_;
     bool decided_{false};

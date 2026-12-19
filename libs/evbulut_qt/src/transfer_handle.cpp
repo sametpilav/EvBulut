@@ -1,6 +1,21 @@
 #include "evbulut/qt/transfer_handle.hpp"
 
+#include <algorithm>
+#include <span>
+
 namespace evbulut::qt {
+
+QString peerIdFromPublicKey(const SignPublicKey& publicKey) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    const auto prefix = std::span<const std::uint8_t>(publicKey.data(), kPeerIdPrefixBytes);
+    QString out;
+    out.reserve(static_cast<qsizetype>(prefix.size() * 2U));
+    for (const std::uint8_t b : prefix) {
+        out.append(QLatin1Char(kHex[(b >> 4U) & 0x0FU]));
+        out.append(QLatin1Char(kHex[b & 0x0FU]));
+    }
+    return out;
+}
 
 TransferHandle::TransferHandle(QString transferId,
                                QString verificationCode,
@@ -68,12 +83,18 @@ IncomingTransfer::IncomingTransfer(QString transferId,
                                    QString verificationCode,
                                    std::function<TransferHandle*(const QString& targetDir)> onAccept,
                                    std::function<void()> onReject,
-                                   QObject* parent)
+                                   QObject* parent,
+                                   SignPublicKey senderIdentityKey)
     : QObject(parent),
       transferId_(std::move(transferId)),
       relativePath_(std::move(relativePath)),
       totalBytes_(totalBytes),
       verificationCode_(std::move(verificationCode)),
+      senderIdentityKey_(senderIdentityKey),
+      senderPeerId_(std::any_of(senderIdentityKey.begin(), senderIdentityKey.end(),
+                                [](std::uint8_t v) { return v != 0U; })
+                        ? peerIdFromPublicKey(senderIdentityKey)
+                        : QString{}),
       onAccept_(std::move(onAccept)),
       onReject_(std::move(onReject)) {}
 

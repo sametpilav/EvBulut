@@ -11,6 +11,7 @@
 #include <QTcpServer>
 
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
@@ -66,7 +67,8 @@ class EvBulutNode : public QObject {
 public:
     explicit EvBulutNode(NodeConfig config = NodeConfig::defaults(),
                          std::unique_ptr<ICryptoProvider> crypto = nullptr,
-                         QObject* parent = nullptr);
+                         QObject* parent = nullptr,
+                         std::optional<SignKeyPair> persistentIdentity = std::nullopt);
     ~EvBulutNode() override;
 
     [[nodiscard]] Result<void> start();

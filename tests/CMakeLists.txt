@@ -39,3 +39,8 @@ if(TARGET evbulut_cli)
     target_compile_definitions(test_cli_smoke PRIVATE EVBULUT_CLI_PATH="$<TARGET_FILE:evbulut_cli>")
     add_dependencies(test_cli_smoke evbulut_cli)
 endif()
+
+if(TARGET evbulut_app_core)
+    evbulut_add_test(test_trusted_peer_store unit/test_trusted_peer_store.cpp evbulut_app_core evbulut::crypto_openssl Qt6::Core)
+    evbulut_add_test(test_app_models unit/test_app_models.cpp evbulut_app_core Qt6::Core)
+endif()

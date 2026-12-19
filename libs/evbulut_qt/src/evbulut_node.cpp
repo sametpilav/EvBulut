@@ -176,7 +176,8 @@ struct EvBulutNode::Impl {
 
 EvBulutNode::EvBulutNode(NodeConfig config,
                          std::unique_ptr<ICryptoProvider> crypto,
-                         QObject* parent)
+                         QObject* parent,
+                         std::optional<SignKeyPair> persistentIdentity)
     : QObject(parent),
       impl_(std::make_unique<Impl>()),
       config_(std::move(config)) {
@@ -196,9 +197,14 @@ EvBulutNode::EvBulutNode(NodeConfig config,
     }
 #endif
     if (impl_->crypto) {
-        auto idRes = impl_->crypto->generateEd25519KeyPair();
-        if (idRes) {
-            impl_->identity = std::move(idRes.value());
+        if (persistentIdentity.has_value() &&
+            persistentIdentity->privateKey.size() == CryptoConstants::kSignPrivateKeyBytes) {
+            impl_->identity = std::move(*persistentIdentity);
+        } else {
+            auto idRes = impl_->crypto->generateEd25519KeyPair();
+            if (idRes) {
+                impl_->identity = std::move(idRes.value());
+            }
         }
         impl_->attachRegistry =
             std::make_unique<StreamAttachRegistry<RxSessionContext>>(*impl_->crypto);
@@ -625,7 +631,8 @@ void EvBulutNode::onNewConnection() {
                             closeAllDataStreams();
                             if (ctx->controlTransport) ctx->controlTransport->close();
                         },
-                        this);
+                        this,
+                        ctx->noise->peerIdentityKey());
                     emit incomingOffer(offer);
                     return;
                 }
@@ -661,7 +668,8 @@ void EvBulutNode::onNewConnection() {
                             closeAllDataStreams();
                             if (ctx->controlTransport) ctx->controlTransport->close();
                         },
-                        this);
+                        this,
+                        ctx->noise->peerIdentityKey());
                     emit incomingOffer(offer);
                     return;
                 }

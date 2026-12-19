@@ -13,11 +13,17 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
         libclang-rt-18-dev \
         cmake \
         git \
+        libdbus-1-3 \
+        libfontconfig1 \
+        libfreetype6 \
         libgl1 \
+        libgl1-mesa-dev \
         libglib2.0-0 \
         libgtest-dev \
+        libopengl-dev \
         libssl-dev \
         libxkbcommon0 \
+        libxkbcommon-dev \
         libzstd-dev \
         ninja-build \
         pkg-config \
@@ -39,7 +45,7 @@ RUN git clone --depth 1 --branch 1.8.2 https://github.com/BLAKE3-team/BLAKE3.git
 # Install official Qt 6.8 LTS binaries for Linux (Ubuntu 24.04 apt only ships Qt 6.4)
 RUN python3 -m pip install --break-system-packages --no-cache-dir aqtinstall && \
     python3 -m aqt install-qt linux desktop "${QT_VERSION}" linux_gcc_64 \
-        -O /opt/qt --archives qtbase icu -b https://ftp.fau.de/qtproject/
+        -O /opt/qt --archives qtbase qtdeclarative icu -b https://ftp.fau.de/qtproject/
 
 FROM deps AS build
 ARG PRESET=ubuntu-gcc-release
