@@ -45,6 +45,12 @@ void TransferHandle::setProgress(const TransferProgress& progress) {
     emit progressChanged(progress_);
 }
 
+void TransferHandle::notifyReconnecting(std::uint32_t attempt,
+                                        std::uint32_t delayMs,
+                                        const QString& reason) {
+    emit reconnecting(attempt, delayMs, reason);
+}
+
 void TransferHandle::fail(const Error& error) {
     state_ = TransferState::Failed;
     emit stateChanged(state_);

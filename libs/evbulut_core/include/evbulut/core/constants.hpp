@@ -210,4 +210,12 @@ struct MultiStreamConstants {
     static constexpr Seconds kRateLimiterStaleTtl = Seconds{300};
 };
 
+struct ReconnectConstants {
+    // Full-Jitter exponential backoff (uniform in [0, min(max, initial * 2^attempt)])
+    static constexpr std::uint32_t kInitialBackoffMs = 250U;
+    static constexpr std::uint32_t kMaxBackoffMs = 10'000U;
+    static constexpr std::uint32_t kDefaultMaxAttempts = 8U;
+    static constexpr std::uint32_t kMaxExponentShift = 16U;
+};
+
 } // namespace evbulut

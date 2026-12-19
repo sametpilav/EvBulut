@@ -4,8 +4,10 @@
 #include <QCommandLineOption>
 #include <QCommandLineParser>
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QTemporaryDir>
@@ -96,11 +98,18 @@ int runSend(QCoreApplication& app, const QStringList& args) {
     QCommandLineOption toOpt("to", "Target host:port endpoint.", "host:port");
     QCommandLineOption streamsOpt("streams", "Maximum parallel TCP streams (1..16).", "count",
                                   QString::number(MultiStreamConstants::kDefaultMaxParallelStreams));
+    QCommandLineOption retriesOpt("retries", "Maximum auto-reconnect attempts on transient TCP drops.", "count",
+                                  QString::number(ReconnectConstants::kDefaultMaxAttempts));
     QCommandLineOption noCompressOpt("no-compress", "Disable adaptive Zstd compression.");
+    QCommandLineOption noDedupOpt("no-dedup", "Disable local delta deduplication.");
+    QCommandLineOption verifyHashOpt("verify-hash", "Compute and emit source file SHA-256 on completion.");
     QCommandLineOption jsonOpt("json", "Emit NDJSON events.");
     parser.addOption(toOpt);
     parser.addOption(streamsOpt);
+    parser.addOption(retriesOpt);
     parser.addOption(noCompressOpt);
+    parser.addOption(noDedupOpt);
+    parser.addOption(verifyHashOpt);
     parser.addOption(jsonOpt);
     parser.addHelpOption();
     parser.process(args);
@@ -125,14 +134,18 @@ int runSend(QCoreApplication& app, const QStringList& args) {
     }
 
     const bool json = parser.isSet(jsonOpt);
+    const bool verifyHash = parser.isSet(verifyHashOpt);
     const std::uint32_t streams = static_cast<std::uint32_t>(std::max(1, parser.value(streamsOpt).toInt()));
+    const std::uint32_t retries = static_cast<std::uint32_t>(std::max(0, parser.value(retriesOpt).toInt()));
 
     auto cfg = qt::NodeConfig::defaults()
                    .withDeviceName("EvBulut-CLI-Sender")
                    .withTransferPort(0)
                    .withDiscoveryEnabled(false)
                    .withCompressionEnabled(!parser.isSet(noCompressOpt))
-                   .withMaxParallelStreams(streams);
+                   .withDeltaDedupEnabled(!parser.isSet(noDedupOpt))
+                   .withMaxParallelStreams(streams)
+                   .withAutoReconnect(retries > 0U, retries);
 
     qt::EvBulutNode node(cfg);
     auto startRes = node.start();
@@ -142,7 +155,11 @@ int runSend(QCoreApplication& app, const QStringList& args) {
     }
 
     int exitCode = 0;
-    auto* tx = node.sendPathToEndpoint(host, port, pos.front());
+    const QString sendPath = pos.front();
+    const auto tStart = std::chrono::steady_clock::now();
+    std::uint64_t lastTotalBytes = 0;
+    std::uint64_t lastDedupBytes = 0;
+    auto* tx = node.sendPathToEndpoint(host, port, sendPath);
     QObject::connect(tx, &qt::TransferHandle::verificationCodeReady, [&](const QString& code) {
         if (json) {
             emitJson({{"event", "sas"}, {"code", code}});
@@ -150,7 +167,23 @@ int runSend(QCoreApplication& app, const QStringList& args) {
             std::cout << "SAS verification code: " << code.toStdString() << '\n';
         }
     });
+    QObject::connect(tx, &qt::TransferHandle::reconnecting,
+                     [&](std::uint32_t attempt, std::uint32_t delayMs, const QString& reason) {
+                         if (json) {
+                             emitJson({
+                                 {"event", "reconnect"},
+                                 {"attempt", static_cast<int>(attempt)},
+                                 {"delayMs", static_cast<int>(delayMs)},
+                                 {"reason", reason}
+                             });
+                         } else {
+                             std::cerr << "\nConnection dropped (" << reason.toStdString()
+                                       << "); retry " << attempt << " in " << delayMs << " ms...\n";
+                         }
+                     });
     QObject::connect(tx, &qt::TransferHandle::progressChanged, [&](const TransferProgress& p) {
+        lastTotalBytes = std::max(lastTotalBytes, p.bytesTotal);
+        lastDedupBytes = std::max(lastDedupBytes, p.bytesDeduplicated);
         if (json) {
             emitJson({
                 {"event", "progress"},
@@ -165,10 +198,37 @@ int runSend(QCoreApplication& app, const QStringList& args) {
         }
     });
     QObject::connect(tx, &qt::TransferHandle::completed, [&]() {
+        const auto tEnd = std::chrono::steady_clock::now();
+        const double elapsedSec = std::max(1e-6, std::chrono::duration<double>(tEnd - tStart).count());
+        const double mibPerSec = (static_cast<double>(lastTotalBytes) / (1024.0 * 1024.0)) / elapsedSec;
+        QString sha256Hex;
+        if (verifyHash && QFileInfo(sendPath).isFile()) {
+            QFile hf(sendPath);
+            if (hf.open(QIODevice::ReadOnly)) {
+                QCryptographicHash h(QCryptographicHash::Sha256);
+                if (h.addData(&hf)) {
+                    sha256Hex = QString::fromLatin1(h.result().toHex());
+                }
+            }
+        }
         if (json) {
-            emitJson({{"event", "completed"}});
+            QJsonObject ev{
+                {"event", "completed"},
+                {"bytesTotal", static_cast<qint64>(lastTotalBytes)},
+                {"bytesDeduplicated", static_cast<qint64>(lastDedupBytes)},
+                {"elapsedSec", elapsedSec},
+                {"mibPerSec", mibPerSec}
+            };
+            if (!sha256Hex.isEmpty()) {
+                ev.insert("sha256", sha256Hex);
+            }
+            emitJson(ev);
         } else {
-            std::cout << "\nTransfer completed successfully.\n";
+            std::cout << "\nTransfer completed successfully (" << mibPerSec << " MiB/s, "
+                      << elapsedSec << " s, resumed/dedup=" << lastDedupBytes << " B).\n";
+            if (!sha256Hex.isEmpty()) {
+                std::cout << "SHA-256: " << sha256Hex.toStdString() << '\n';
+            }
         }
         app.quit();
     });

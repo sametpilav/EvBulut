@@ -36,6 +36,10 @@ struct NodeConfig {
     Seconds idleTimeout{SecurityLimits::kIdleTimeout};
     std::uint32_t handshakeRateBurst{SecurityLimits::kDefaultHandshakeRateBurst};
     double handshakeRatePerSec{SecurityLimits::kDefaultHandshakeRatePerSec};
+    bool autoReconnect{true};
+    std::uint32_t maxReconnectAttempts{ReconnectConstants::kDefaultMaxAttempts};
+    std::uint32_t initialReconnectBackoffMs{ReconnectConstants::kInitialBackoffMs};
+    std::uint32_t maxReconnectBackoffMs{ReconnectConstants::kMaxBackoffMs};
 
     [[nodiscard]] static NodeConfig defaults() { return NodeConfig{}; }
     [[nodiscard]] NodeConfig& withDeviceName(QString name) { deviceName = std::move(name); return *this; }
@@ -53,6 +57,17 @@ struct NodeConfig {
     [[nodiscard]] NodeConfig& withHandshakeRateLimit(std::uint32_t burst, double perSec) {
         handshakeRateBurst = burst;
         handshakeRatePerSec = perSec;
+        return *this;
+    }
+    [[nodiscard]] NodeConfig& withAutoReconnect(bool enabled,
+                                                std::uint32_t maxAttempts = ReconnectConstants::kDefaultMaxAttempts) {
+        autoReconnect = enabled;
+        maxReconnectAttempts = maxAttempts;
+        return *this;
+    }
+    [[nodiscard]] NodeConfig& withReconnectBackoffMs(std::uint32_t initialMs, std::uint32_t maxMs) {
+        initialReconnectBackoffMs = initialMs;
+        maxReconnectBackoffMs = maxMs;
         return *this;
     }
 };

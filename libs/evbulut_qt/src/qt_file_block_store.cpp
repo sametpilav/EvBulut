@@ -11,6 +11,26 @@
 #include <QString>
 
 namespace evbulut::qt {
+namespace {
+
+[[nodiscard]] QString pathToQString(const std::filesystem::path& path) {
+#if defined(_WIN32)
+    return QString::fromStdWString(path.wstring());
+#else
+    return QString::fromUtf8(path.string().c_str());
+#endif
+}
+
+[[nodiscard]] std::filesystem::path qStringToPath(const QString& path) {
+#if defined(_WIN32)
+    return std::filesystem::path(path.toStdWString());
+#else
+    const QByteArray utf8 = path.toUtf8();
+    return std::filesystem::path(std::string(utf8.constData(), static_cast<std::size_t>(utf8.size())));
+#endif
+}
+
+} // namespace
 
 QtFileBlockStore::QtFileBlockStore(std::filesystem::path rootDirectory,
                                    CaseCollisionPolicy collisionPolicy)
@@ -54,7 +74,7 @@ Result<void> QtFileBlockStore::prepare(const std::string& transferId,
     if (!existingPartMatches) {
         auto preRes = platform_fs::preallocateFile(partPath, totalBytes);
         if (!preRes) {
-            QFile file(QString::fromStdString(partPath.string()));
+            QFile file(pathToQString(partPath));
             if (!file.open(QIODevice::ReadWrite)) {
                 return Error::make(ErrorCategory::Io, ErrorCode::FileOpenFailed,
                                    file.errorString().toStdString());
@@ -63,7 +83,7 @@ Result<void> QtFileBlockStore::prepare(const std::string& transferId,
         }
     }
 
-    auto partHandle = std::make_unique<QFile>(QString::fromStdString(partPath.string()));
+    auto partHandle = std::make_unique<QFile>(pathToQString(partPath));
     if (!partHandle->open(QIODevice::ReadWrite)) {
         return Error::make(ErrorCategory::Io, ErrorCode::FileOpenFailed,
                            partHandle->errorString().toStdString());
@@ -153,7 +173,7 @@ std::optional<TransferJournal> QtFileBlockStore::tryLoadJournalForOffer(
         return std::nullopt;
     }
 
-    QFile jFile(QString::fromStdString(journalPath.string()));
+    QFile jFile(pathToQString(journalPath));
     if (!jFile.open(QIODevice::ReadOnly)) {
         return std::nullopt;
     }
@@ -174,7 +194,7 @@ std::optional<TransferJournal> QtFileBlockStore::tryLoadJournalForOffer(
 
     // Zero-trust verification: re-hash every chunk marked verified inside .evbpart!
     // Any tampered/corrupted chunk on disk is cleared so sender retransmits it cleanly.
-    QFile partFile(QString::fromStdString(partPath.string()));
+    QFile partFile(pathToQString(partPath));
     if (!partFile.open(QIODevice::ReadOnly)) {
         return std::nullopt;
     }
@@ -207,11 +227,17 @@ Result<void> QtFileBlockStore::saveJournalAtomic(const std::string& transferId,
                            "Transfer entry not found for journal save");
     }
 
+    // Ensure every chunk marked verified in the journal is flushed out of Qt's
+    // userspace buffer into OS storage before publishing the updated journal.
+    if (it->second.openPartFile && it->second.openPartFile->isOpen()) {
+        it->second.openPartFile->flush();
+    }
+
     const auto bytes = journal.serialize();
     std::filesystem::path tmpPath = it->second.journalPath;
     tmpPath += ".tmp";
 
-    QFile out(QString::fromStdString(tmpPath.string()));
+    QFile out(pathToQString(tmpPath));
     if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
         return Error::make(ErrorCategory::Io, ErrorCode::FileOpenFailed,
                            out.errorString().toStdString());
@@ -229,6 +255,17 @@ Result<void> QtFileBlockStore::saveJournalAtomic(const std::string& transferId,
                            "Failed writing temporary journal file");
     }
     return platform_fs::atomicReplaceFile(tmpPath, it->second.journalPath);
+}
+
+void QtFileBlockStore::flushAndCloseHandle(const std::string& transferId) {
+    const auto it = entries_.find(transferId);
+    if (it == entries_.end()) {
+        return;
+    }
+    if (it->second.openPartFile && it->second.openPartFile->isOpen()) {
+        it->second.openPartFile->flush();
+        it->second.openPartFile->close();
+    }
 }
 
 void QtFileBlockStore::removeJournal(const std::string& transferId) const {
@@ -249,7 +286,7 @@ LocalChunkIndex QtFileBlockStore::buildLocalDedupIndex(const IChunkingStrategy& 
     }
 
     std::uint64_t totalScanned = 0;
-    const QString rootStr = QString::fromStdString(rootDir_.string());
+    const QString rootStr = pathToQString(rootDir_);
     QDirIterator it(rootStr, QDir::Files | QDir::NoSymLinks, QDirIterator::Subdirectories);
     while (it.hasNext() && !index.isFull() &&
            totalScanned < StreamingConstants::kMaxLocalDedupScanBytes.value) {
@@ -275,7 +312,7 @@ LocalChunkIndex QtFileBlockStore::buildLocalDedupIndex(const IChunkingStrategy& 
             continue;
         }
         totalScanned += src.totalSize();
-        const std::filesystem::path absPath(info.absoluteFilePath().toStdString());
+        const std::filesystem::path absPath = qStringToPath(info.absoluteFilePath());
         for (const auto& c : chunksRes.value()) {
             if (!index.insert(c.hash, LocalChunkRef{absPath, c.offset, c.length}) && index.isFull()) {
                 break;
@@ -318,7 +355,7 @@ Result<void> QtFileBlockStore::commit(const std::string& transferId) {
 
     // Strip any accidental executable/special permissions on incoming files (POSIX safety)
     QFile::setPermissions(
-        QString::fromStdString(it->second.finalPath.string()),
+        pathToQString(it->second.finalPath),
         QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ReadGroup | QFileDevice::ReadOther);
 
     entries_.erase(it);

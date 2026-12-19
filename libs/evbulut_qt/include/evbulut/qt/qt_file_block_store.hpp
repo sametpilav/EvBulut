@@ -48,6 +48,7 @@ public:
         const ICryptoProvider& crypto) const;
     [[nodiscard]] Result<void> saveJournalAtomic(const std::string& transferId,
                                                  const TransferJournal& journal) const;
+    void flushAndCloseHandle(const std::string& transferId);
     void removeJournal(const std::string& transferId) const;
 
     // Bounded local chunk index for cross-file delta deduplication inside rootDirectory

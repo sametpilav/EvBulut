@@ -32,6 +32,7 @@ endif()
 
 if(TARGET evbulut::qt AND TARGET evbulut::crypto_openssl)
     evbulut_add_test(test_qt_node integration/test_qt_node.cpp evbulut::qt evbulut::crypto_openssl Qt6::Core Qt6::Network)
+    evbulut_add_test(test_resume_reconnect integration/test_resume_reconnect.cpp evbulut::qt evbulut::crypto_openssl Qt6::Core Qt6::Network)
 endif()
 
 if(TARGET evbulut_cli)

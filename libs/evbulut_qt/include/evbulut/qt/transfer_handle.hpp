@@ -28,6 +28,7 @@ public:
     void setVerificationCode(QString code);
     void setState(TransferState next);
     void setProgress(const TransferProgress& progress);
+    void notifyReconnecting(std::uint32_t attempt, std::uint32_t delayMs, const QString& reason);
     void fail(const Error& error);
 
     void setControlCallbacks(std::function<void()> onPause,
@@ -43,6 +44,7 @@ signals:
     void stateChanged(evbulut::TransferState state);
     void progressChanged(const evbulut::TransferProgress& progress);
     void verificationCodeReady(const QString& code);
+    void reconnecting(std::uint32_t attempt, std::uint32_t delayMs, const QString& reason);
     void completed();
     void failed(const QString& reason);
 
