@@ -506,25 +506,74 @@ Result<void> NoiseSession::rekey() {
         return Error::make(ErrorCategory::Protocol, ErrorCode::InvalidStateTransition,
                            "Cannot rekey before session is established");
     }
-    std::array<std::uint8_t, ProtocolConstants::kBytesPerWord64> epochSalt{};
-    wire_le::writeU64(epochSalt.data(), keyEpoch_ + 1ULL);
+    return rekeyToEpoch(keyEpoch_ + 1ULL);
+}
 
-    auto newSend = crypto_.hkdfSha256(sendKey_.span(), epochSalt, asBytes(kRekeyLabel), CryptoConstants::kSymmetricKeyBytes);
-    if (!newSend) {
-        return newSend.error();
+Result<void> NoiseSession::rekeyToEpoch(std::uint64_t targetEpoch) {
+    if (!isEstablished()) {
+        return Error::make(ErrorCategory::Protocol, ErrorCode::InvalidStateTransition,
+                           "Cannot rekey before session is established");
     }
-    auto newRecv = crypto_.hkdfSha256(recvKey_.span(), epochSalt, asBytes(kRekeyLabel), CryptoConstants::kSymmetricKeyBytes);
-    if (!newRecv) {
-        return newRecv.error();
+    if (targetEpoch <= keyEpoch_) {
+        // Idempotent: already at or past requested epoch
+        return Result<void>::ok();
     }
-    sendKey_ = std::move(newSend.value());
-    recvKey_ = std::move(newRecv.value());
-    keyEpoch_ += 1ULL;
+
+    while (keyEpoch_ < targetEpoch) {
+        std::array<std::uint8_t, ProtocolConstants::kBytesPerWord64> epochSalt{};
+        wire_le::writeU64(epochSalt.data(), keyEpoch_ + 1ULL);
+
+        auto newSend = crypto_.hkdfSha256(
+            sendKey_.span(), epochSalt, asBytes(kRekeyLabel), CryptoConstants::kSymmetricKeyBytes);
+        if (!newSend) {
+            return newSend.error();
+        }
+        auto newRecv = crypto_.hkdfSha256(
+            recvKey_.span(), epochSalt, asBytes(kRekeyLabel), CryptoConstants::kSymmetricKeyBytes);
+        if (!newRecv) {
+            return newRecv.error();
+        }
+        sendKey_ = std::move(newSend.value());
+        recvKey_ = std::move(newRecv.value());
+        keyEpoch_ += 1ULL;
+    }
+
     framesSentSinceRekey_ = 0;
     bytesSentSinceRekey_ = 0;
     lastRekeyUs_ = (clock_ != nullptr) ? clock_->nowMicroseconds() : 0ULL;
     streams_.clear();
     return Result<void>::ok();
+}
+
+Result<std::array<std::uint8_t, MultiStreamConstants::kAttachTokenBytes>>
+NoiseSession::deriveStreamAttachToken() const {
+    if (!isEstablished()) {
+        return Error::make(ErrorCategory::Protocol, ErrorCode::InvalidStateTransition,
+                           "Cannot derive StreamAttach token before handshake completes");
+    }
+    auto tokRes = crypto_.hkdfSha256(
+        chainingKey_.span(),
+        transcriptHash_,
+        asBytes(ProtocolConstants::kStreamAttachDomainLabel),
+        MultiStreamConstants::kAttachTokenBytes);
+    if (!tokRes) {
+        return tokRes.error();
+    }
+    std::array<std::uint8_t, MultiStreamConstants::kAttachTokenBytes> token{};
+    std::memcpy(token.data(), tokRes.value().data(), token.size());
+    return token;
+}
+
+bool NoiseSession::verifyStreamAttachToken(
+    std::span<const std::uint8_t> candidateToken) const noexcept {
+    if (!isEstablished() || candidateToken.size() != MultiStreamConstants::kAttachTokenBytes) {
+        return false;
+    }
+    auto expected = deriveStreamAttachToken();
+    if (!expected) {
+        return false;
+    }
+    return crypto_.constantTimeEquals(expected.value(), candidateToken);
 }
 
 } // namespace evbulut

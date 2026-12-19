@@ -107,3 +107,46 @@ TEST(Security, NoiseXxRejectsTamperedHandshakeReply) {
     EXPECT_FALSE(initiator.handleResponderReplyAndFinish(m2.value()));
     EXPECT_EQ(initiator.state(), HandshakeState::Failed);
 }
+
+TEST(Security, StreamAttachTokenAndIdempotentRekeyToEpoch) {
+    crypto::OpenSslCryptoProvider crypto;
+    auto idInit = crypto.generateEd25519KeyPair();
+    auto idResp = crypto.generateEd25519KeyPair();
+    ASSERT_TRUE(idInit && idResp);
+
+    NoiseSession initiator(HandshakeRole::Initiator, crypto, std::move(idInit.value()));
+    NoiseSession responder(HandshakeRole::Responder, crypto, std::move(idResp.value()));
+
+    auto m1 = initiator.createInitiatorHello();
+    ASSERT_TRUE(m1);
+    auto m2 = responder.handleInitiatorHelloAndReply(m1.value());
+    ASSERT_TRUE(m2);
+    auto m3 = initiator.handleResponderReplyAndFinish(m2.value());
+    ASSERT_TRUE(m3);
+    ASSERT_TRUE(responder.handleInitiatorFinish(m3.value()));
+
+    auto tokI = initiator.deriveStreamAttachToken();
+    auto tokR = responder.deriveStreamAttachToken();
+    ASSERT_TRUE(tokI && tokR);
+    EXPECT_TRUE(responder.verifyStreamAttachToken(tokI.value()));
+    EXPECT_TRUE(initiator.verifyStreamAttachToken(tokR.value()));
+
+    auto forged = tokI.value();
+    forged[0] ^= 0x01U;
+    EXPECT_FALSE(responder.verifyStreamAttachToken(forged));
+
+    // Epoch-synchronized idempotent rekeying
+    ASSERT_TRUE(initiator.rekeyToEpoch(2));
+    ASSERT_TRUE(initiator.rekeyToEpoch(2)); // Idempotent no-op
+    EXPECT_EQ(initiator.currentKeyEpoch(), 2U);
+    ASSERT_TRUE(responder.rekeyToEpoch(2));
+    EXPECT_EQ(responder.currentKeyEpoch(), 2U);
+
+    const std::vector<std::uint8_t> pt = {1, 2, 3, 4};
+    SequenceNumber seq{0};
+    auto ct = initiator.seal(StreamId{3}, {}, pt, seq);
+    ASSERT_TRUE(ct);
+    auto out = responder.open(StreamId{3}, seq, {}, ct.value());
+    ASSERT_TRUE(out);
+    EXPECT_EQ(out.value(), pt);
+}

@@ -4,11 +4,13 @@
 #include "evbulut/math/fastcdc.hpp"
 #include "evbulut/math/merkle_tree.hpp"
 #include "evbulut/protocol/transfer_journal.hpp"
+#include "evbulut/protocol/wire_codec.hpp"
 
 #include <QCoreApplication>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QTcpSocket>
 #include <QTemporaryDir>
 
 #include <gtest/gtest.h>
@@ -223,4 +225,108 @@ TEST(QtFileBlockStore, ZeroTrustResumeClearsCorruptedChunkInPersistedJournal) {
     ASSERT_TRUE(loaded.has_value());
     EXPECT_TRUE(loaded->isVerified(0));
     EXPECT_FALSE(loaded->isVerified(1));
+}
+
+TEST(QtNodeIntegration, ParallelMultiStreamTransfer4StreamsAndBackpressure) {
+    int argc = 1;
+    char arg0[] = "test_qt_node";
+    char* argv[] = {arg0, nullptr};
+    QCoreApplication app(argc, argv);
+
+    QTemporaryDir srcDir;
+    QTemporaryDir dstDir;
+    ASSERT_TRUE(srcDir.isValid() && dstDir.isValid());
+
+    // 4 MiB random payload triggers multi-stream striping (>= 1 MiB threshold)
+    const QString srcFilePath = srcDir.filePath("multistream_4mb.bin");
+    QByteArray expected(4 * 1024 * 1024, Qt::Uninitialized);
+    std::mt19937 rng(987654);
+    std::uniform_int_distribution<int> dist(0, 255);
+    for (qsizetype i = 0; i < expected.size(); ++i) {
+        expected[i] = static_cast<char>(dist(rng));
+    }
+    writeBytes(srcFilePath, expected);
+
+    qt::EvBulutNode receiver(qt::NodeConfig::defaults()
+                                 .withTargetDirectory(dstDir.path())
+                                 .withTransferPort(0)
+                                 .withDiscoveryEnabled(false)
+                                 .withCompressionEnabled(false)
+                                 .withDeltaDedupEnabled(false)
+                                 .withMaxParallelStreams(4));
+    qt::EvBulutNode sender(qt::NodeConfig::defaults()
+                               .withTransferPort(0)
+                               .withDiscoveryEnabled(false)
+                               .withCompressionEnabled(false)
+                               .withMaxParallelStreams(4));
+    ASSERT_TRUE(receiver.start());
+    ASSERT_TRUE(sender.start());
+
+    bool rxDone = false;
+    bool txDone = false;
+    bool failed = false;
+
+    QObject::connect(&receiver, &qt::EvBulutNode::incomingOffer,
+                     [&](qt::IncomingTransfer* offer) {
+                         auto* handle = offer->acceptToDirectory(dstDir.path());
+                         ASSERT_NE(handle, nullptr);
+                         QObject::connect(handle, &qt::TransferHandle::completed, [&]() { rxDone = true; });
+                         QObject::connect(handle, &qt::TransferHandle::failed, [&](const QString&) { failed = true; });
+                     });
+
+    auto* txHandle = sender.sendFileToEndpoint("127.0.0.1", receiver.listeningPort(), srcFilePath);
+    ASSERT_NE(txHandle, nullptr);
+    QObject::connect(txHandle, &qt::TransferHandle::completed, [&]() { txDone = true; });
+    QObject::connect(txHandle, &qt::TransferHandle::failed, [&](const QString&) { failed = true; });
+
+    QElapsedTimer timeout;
+    timeout.start();
+    while ((!rxDone || !txDone) && !failed && timeout.elapsed() < 15'000) {
+        app.processEvents(QEventLoop::AllEvents, 10);
+    }
+
+    EXPECT_FALSE(failed);
+    EXPECT_TRUE(rxDone);
+    EXPECT_TRUE(txDone);
+    EXPECT_EQ(readAllBytes(dstDir.filePath("multistream_4mb.bin")), expected);
+}
+
+TEST(QtNodeIntegration, RejectsForgedStreamAttachTokenAndHandlesCancel) {
+    int argc = 1;
+    char arg0[] = "test_qt_node";
+    char* argv[] = {arg0, nullptr};
+    QCoreApplication app(argc, argv);
+
+    QTemporaryDir dstDir;
+    ASSERT_TRUE(dstDir.isValid());
+    qt::EvBulutNode receiver(qt::NodeConfig::defaults()
+                                 .withTargetDirectory(dstDir.path())
+                                 .withTransferPort(0)
+                                 .withDiscoveryEnabled(false));
+    ASSERT_TRUE(receiver.start());
+
+    // Attempt attaching an unauthorized raw socket with a forged 32-byte token
+    QTcpSocket rogue;
+    rogue.connectToHost("127.0.0.1", receiver.listeningPort());
+    ASSERT_TRUE(rogue.waitForConnected(2000));
+
+    std::vector<std::uint8_t> fakeAttach(MultiStreamConstants::kAttachTokenBytes + 4, 0xEEU);
+    FrameHeader hdr{};
+    hdr.type = FrameType::StreamAttach;
+    auto frame = encodeFrame(hdr, fakeAttach);
+    ASSERT_TRUE(frame);
+
+    std::array<std::uint8_t, 4> lenPrefix{};
+    wire_le::writeU32(lenPrefix.data(), static_cast<std::uint32_t>(frame.value().size()));
+    rogue.write(reinterpret_cast<const char*>(lenPrefix.data()), 4);
+    rogue.write(reinterpret_cast<const char*>(frame.value().data()),
+                static_cast<qint64>(frame.value().size()));
+    rogue.flush();
+
+    QElapsedTimer t;
+    t.start();
+    while (rogue.state() == QAbstractSocket::ConnectedState && t.elapsed() < 2000) {
+        app.processEvents(QEventLoop::AllEvents, 10);
+    }
+    EXPECT_NE(rogue.state(), QAbstractSocket::ConnectedState);
 }

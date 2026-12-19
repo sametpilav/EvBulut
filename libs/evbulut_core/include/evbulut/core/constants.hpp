@@ -38,6 +38,7 @@ struct ProtocolConstants {
     static constexpr std::string_view kDefaultMulticastGroupV4 = "239.255.77.81";
     static constexpr std::string_view kSasDomainLabel = "evbulut-ebp1-sas-v1";
     static constexpr std::string_view kStreamKeyDomainLabel = "evbulut-ebp1-stream-key-v1";
+    static constexpr std::string_view kStreamAttachDomainLabel = "evbulut-ebp1-stream-attach-v1";
     static constexpr std::string_view kDiscoveryBeaconLabel = "evbulut-ebp1-beacon-v1";
     static constexpr std::string_view kPartFileSuffix = ".evbpart";
     static constexpr std::string_view kJournalFileSuffix = ".evbjournal";
@@ -191,6 +192,22 @@ struct BundleConstants {
     static constexpr std::size_t kMaxBundleFiles = 100'000U;
     static constexpr std::size_t kMaxBundleDirectories = 50'000U;
     static constexpr std::size_t kMaxCaseCollisionSuffixAttempts = 10'000U;
+};
+
+struct BackpressureConstants {
+    static constexpr Bytes kMinBackpressureBytes = 1_MiB;
+    static constexpr Bytes kMaxBackpressureBytes = 8_MiB;
+    static constexpr Bytes kMinSocketBufferBytes = 256_KiB;
+    static constexpr Bytes kMaxSocketBufferBytes = 8_MiB;
+    static constexpr Bytes kMinFileBytesForMultiStream = 1_MiB;
+};
+
+struct MultiStreamConstants {
+    static constexpr std::uint32_t kDefaultMaxParallelStreams = 4U;
+    static constexpr std::uint32_t kAbsoluteMaxParallelStreams = 16U;
+    static constexpr std::size_t kAttachTokenBytes = 32U;
+    static constexpr std::size_t kMaxGlobalActiveHandshakes = 64U;
+    static constexpr Seconds kRateLimiterStaleTtl = Seconds{300};
 };
 
 } // namespace evbulut

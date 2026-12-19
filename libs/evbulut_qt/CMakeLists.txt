@@ -5,6 +5,7 @@ set(EVBULUT_QT_HEADERS
     include/evbulut/qt/qt_file_byte_source.hpp
     include/evbulut/qt/folder_scanner.hpp
     include/evbulut/qt/qt_file_block_store.hpp
+    include/evbulut/qt/stream_attach_registry.hpp
     include/evbulut/qt/qt_udp_discovery.hpp
     include/evbulut/qt/qt_tcp_transport.hpp
     include/evbulut/qt/transfer_handle.hpp

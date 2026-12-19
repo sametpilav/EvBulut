@@ -74,7 +74,15 @@ public:
 
     // Rekeying support
     [[nodiscard]] bool needsRekey() const noexcept;
+    [[nodiscard]] std::uint64_t currentKeyEpoch() const noexcept { return keyEpoch_; }
     [[nodiscard]] Result<void> rekey();
+    [[nodiscard]] Result<void> rekeyToEpoch(std::uint64_t targetEpoch);
+
+    // Parallel TCP data stream binding token (HKDF derived from established chaining key)
+    [[nodiscard]] Result<std::array<std::uint8_t, MultiStreamConstants::kAttachTokenBytes>>
+    deriveStreamAttachToken() const;
+    [[nodiscard]] bool verifyStreamAttachToken(
+        std::span<const std::uint8_t> candidateToken) const noexcept;
 
     [[nodiscard]] static AeadNonce buildNonce(StreamId streamId, SequenceNumber seq) noexcept;
 

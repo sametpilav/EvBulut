@@ -18,6 +18,8 @@ evbulut_add_test(test_gf256_rs_fec unit/test_gf256_rs_fec.cpp)
 evbulut_add_test(test_path_sanitizer_xplat unit/test_path_sanitizer_xplat.cpp)
 evbulut_add_test(test_bdp_controller unit/test_bdp_controller.cpp)
 evbulut_add_test(test_buffer_pool unit/test_buffer_pool.cpp)
+evbulut_add_test(test_handshake_rate_limiter unit/test_handshake_rate_limiter.cpp)
+evbulut_add_test(test_chunk_work_queue unit/test_chunk_work_queue.cpp)
 
 if(TARGET evbulut::crypto_openssl)
     evbulut_add_test(test_security unit/test_security.cpp evbulut::crypto_openssl)

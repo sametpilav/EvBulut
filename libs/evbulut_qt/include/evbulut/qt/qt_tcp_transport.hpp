@@ -3,6 +3,7 @@
 #include "evbulut/core/interfaces.hpp"
 
 #include <QByteArray>
+#include <QChronoTimer>
 #include <QObject>
 #include <QTcpSocket>
 
@@ -11,7 +12,12 @@
 namespace evbulut::qt {
 
 // Length-prefixed TCP stream adapter implementing ITransportChannel.
-// Uses TCP_NODELAY and Qt 6.8 resizeForOverwrite() for zero-init-free hot-path reads.
+// Features:
+//   - TCP_NODELAY + TCP Keep-Alive
+//   - Qt 6.8 resizeForOverwrite() for zero-init-free hot-path reads
+//   - Backpressure reporting (bytesToWrite() + writeBufferDrained signal)
+//   - BDP-derived socket buffer tuning (SO_SNDBUF / SO_RCVBUF)
+//   - QChronoTimer idle timeout protection
 class QTcpTransportAdapter final : public QObject, public ITransportChannel {
     Q_OBJECT
 public:
@@ -29,10 +35,21 @@ public:
     void close() override;
     [[nodiscard]] bool isOpen() const noexcept override;
 
+    [[nodiscard]] std::uint64_t bytesToWrite() const noexcept;
+    void setSocketBufferTargets(Bytes sendBuffer, Bytes recvBuffer);
+    void setIdleTimeout(Seconds timeout);
+    void touchActivity() noexcept;
+
     [[nodiscard]] QTcpSocket* socket() const noexcept { return socket_; }
+
+signals:
+    void writeBufferDrained(qint64 remainingBytes);
+    void idleTimedOut();
 
 private slots:
     void onReadyRead();
+    void onBytesWritten(qint64 bytes);
+    void onIdleTimeout();
     void onDisconnected();
 
 private:
@@ -40,6 +57,7 @@ private:
     FrameReceivedCallback onFrame_;
     DisconnectedCallback onDisconnected_;
     QByteArray rxBuffer_{};
+    QChronoTimer idleTimer_{};
     bool closing_{false};
 };
 

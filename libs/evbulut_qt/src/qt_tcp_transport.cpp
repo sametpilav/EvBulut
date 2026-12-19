@@ -3,6 +3,7 @@
 #include "evbulut/core/constants.hpp"
 #include "evbulut/protocol/wire_codec.hpp"
 
+#include <algorithm>
 #include <array>
 
 namespace evbulut::qt {
@@ -15,17 +16,63 @@ QTcpTransportAdapter::QTcpTransportAdapter(QTcpSocket* socket,
       socket_(socket),
       onFrame_(std::move(onFrame)),
       onDisconnected_(std::move(onDisconnected)) {
+    idleTimer_.setSingleShot(true);
+    connect(&idleTimer_, &QChronoTimer::timeout, this, &QTcpTransportAdapter::onIdleTimeout);
+
     if (socket_ != nullptr) {
         socket_->setParent(this);
         socket_->setSocketOption(QAbstractSocket::LowDelayOption, 1);
         socket_->setSocketOption(QAbstractSocket::KeepAliveOption, 1);
         connect(socket_, &QTcpSocket::readyRead, this, &QTcpTransportAdapter::onReadyRead);
+        connect(socket_, &QTcpSocket::bytesWritten, this, &QTcpTransportAdapter::onBytesWritten);
         connect(socket_, &QTcpSocket::disconnected, this, &QTcpTransportAdapter::onDisconnected);
     }
 }
 
 QTcpTransportAdapter::~QTcpTransportAdapter() {
     close();
+}
+
+void QTcpTransportAdapter::setSocketBufferTargets(Bytes sendBuffer, Bytes recvBuffer) {
+    if (socket_ == nullptr) {
+        return;
+    }
+    const std::uint64_t clampedSend = std::clamp(
+        sendBuffer.value,
+        BackpressureConstants::kMinSocketBufferBytes.value,
+        BackpressureConstants::kMaxSocketBufferBytes.value);
+    const std::uint64_t clampedRecv = std::clamp(
+        recvBuffer.value,
+        BackpressureConstants::kMinSocketBufferBytes.value,
+        BackpressureConstants::kMaxSocketBufferBytes.value);
+
+    socket_->setSocketOption(QAbstractSocket::SendBufferSizeSocketOption,
+                             static_cast<int>(clampedSend));
+    socket_->setSocketOption(QAbstractSocket::ReceiveBufferSizeSocketOption,
+                             static_cast<int>(clampedRecv));
+}
+
+void QTcpTransportAdapter::setIdleTimeout(Seconds timeout) {
+    if (timeout.count() <= 0) {
+        idleTimer_.stop();
+        return;
+    }
+    idleTimer_.setInterval(timeout);
+    idleTimer_.start();
+}
+
+void QTcpTransportAdapter::touchActivity() noexcept {
+    if (idleTimer_.isActive()) {
+        idleTimer_.start();
+    }
+}
+
+std::uint64_t QTcpTransportAdapter::bytesToWrite() const noexcept {
+    if (socket_ == nullptr) {
+        return 0ULL;
+    }
+    const qint64 pending = socket_->bytesToWrite();
+    return (pending > 0) ? static_cast<std::uint64_t>(pending) : 0ULL;
 }
 
 Result<void> QTcpTransportAdapter::sendFrame(StreamId /*stream*/,
@@ -52,10 +99,12 @@ Result<void> QTcpTransportAdapter::sendFrame(StreamId /*stream*/,
         return Error::make(ErrorCategory::Transport, ErrorCode::ConnectionClosed,
                            socket_->errorString().toStdString());
     }
+    touchActivity();
     return Result<void>::ok();
 }
 
 void QTcpTransportAdapter::close() {
+    idleTimer_.stop();
     if (closing_ || socket_ == nullptr) {
         return;
     }
@@ -74,6 +123,7 @@ void QTcpTransportAdapter::onReadyRead() {
     if (socket_ == nullptr) {
         return;
     }
+    touchActivity();
 
     const qint64 avail = socket_->bytesAvailable();
     if (avail > 0) {
@@ -116,7 +166,20 @@ void QTcpTransportAdapter::onReadyRead() {
     }
 }
 
+void QTcpTransportAdapter::onBytesWritten(qint64 /*bytes*/) {
+    touchActivity();
+    if (socket_ != nullptr) {
+        emit writeBufferDrained(socket_->bytesToWrite());
+    }
+}
+
+void QTcpTransportAdapter::onIdleTimeout() {
+    emit idleTimedOut();
+    close();
+}
+
 void QTcpTransportAdapter::onDisconnected() {
+    idleTimer_.stop();
     if (onDisconnected_) {
         onDisconnected_();
     }

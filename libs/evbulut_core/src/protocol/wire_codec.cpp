@@ -12,6 +12,7 @@ namespace {
         case FrameType::HandshakeInit:
         case FrameType::HandshakeResp:
         case FrameType::HandshakeFinish:
+        case FrameType::StreamAttach:
         case FrameType::OfferManifest:
         case FrameType::DeltaBitmap:
         case FrameType::BundleOffer:

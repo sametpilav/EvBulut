@@ -15,6 +15,7 @@ enum class FrameType : std::uint8_t {
     HandshakeInit = 0x01,
     HandshakeResp = 0x02,
     HandshakeFinish = 0x03,
+    StreamAttach = 0x04,
     OfferManifest = 0x10,
     DeltaBitmap = 0x11,
     BundleOffer = 0x12,

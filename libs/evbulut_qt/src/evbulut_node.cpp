@@ -12,7 +12,10 @@
 #include "evbulut/qt/qt_monotonic_clock.hpp"
 #include "evbulut/qt/qt_tcp_transport.hpp"
 #include "evbulut/qt/qt_udp_discovery.hpp"
+#include "evbulut/qt/stream_attach_registry.hpp"
+#include "evbulut/security/handshake_rate_limiter.hpp"
 #include "evbulut/security/noise_session.hpp"
+#include "evbulut/transport/chunk_work_queue.hpp"
 
 #if defined(EVBULUT_QT_HAS_OPENSSL)
     #include "evbulut/crypto/openssl_crypto_provider.hpp"
@@ -28,10 +31,16 @@
 #include <QTcpSocket>
 #include <QUuid>
 
+#include <algorithm>
+#include <array>
+#include <cstring>
 #include <filesystem>
 
 namespace evbulut::qt {
 namespace {
+
+constexpr std::size_t kStreamAttachPayloadBytes =
+    MultiStreamConstants::kAttachTokenBytes + ProtocolConstants::kStreamIdFieldBytes;
 
 SignKeyPair cloneSignKeyPair(const SignKeyPair& src, SecureWipeFn wipe) {
     SignKeyPair copy{};
@@ -62,6 +71,43 @@ private:
     TransferHandle* handle_;
 };
 
+std::uint64_t computeHighWaterMark(const TransferSession& session) noexcept {
+    const auto snap = session.bdp().snapshot();
+    return std::clamp(
+        snap.targetWindowBytes.value,
+        BackpressureConstants::kMinBackpressureBytes.value,
+        BackpressureConstants::kMaxBackpressureBytes.value);
+}
+
+std::uint32_t chooseStreamCount(std::uint32_t configuredMax,
+                                std::uint64_t fileBytes,
+                                std::size_t missingChunkCount) noexcept {
+    if (fileBytes < BackpressureConstants::kMinFileBytesForMultiStream.value ||
+        missingChunkCount <= 1U) {
+        return 1U;
+    }
+    const std::uint32_t clampedMax = std::clamp(
+        configuredMax,
+        BdpConstants::kMinParallelStreams,
+        MultiStreamConstants::kAbsoluteMaxParallelStreams);
+    return static_cast<std::uint32_t>(
+        std::min<std::uint64_t>(clampedMax, static_cast<std::uint64_t>(missingChunkCount)));
+}
+
+void sendControlFrame(QTcpTransportAdapter* transport,
+                      FrameType type,
+                      std::span<const std::uint8_t> payload = {}) {
+    if (transport == nullptr || !transport->isOpen()) {
+        return;
+    }
+    FrameHeader hdr{};
+    hdr.type = type;
+    auto wire = encodeFrame(hdr, payload);
+    if (wire) {
+        (void)transport->sendFrame(StreamId{0}, wire.value());
+    }
+}
+
 void sendOfferForFile(std::shared_ptr<QtFileByteSource> source,
                       std::shared_ptr<TransferSession> session,
                       const std::string& wireRelPath,
@@ -90,56 +136,30 @@ void sendOfferForFile(std::shared_ptr<QtFileByteSource> source,
         if (transport) transport->close();
         return;
     }
-    FrameHeader hdr{};
-    hdr.type = FrameType::OfferManifest;
-    auto wire = encodeFrame(hdr, serRes.value());
-    if (wire && transport) {
-        (void)transport->sendFrame(StreamId{0}, wire.value());
-    }
+    sendControlFrame(transport, FrameType::OfferManifest, serRes.value());
 }
 
-void streamMissingChunks(const std::vector<std::uint64_t>& missingIndices,
-                         const TransferManifest& manifest,
-                         QtFileByteSource& source,
-                         TransferSession& session,
-                         NoiseSession& noise,
-                         QTcpTransportAdapter* transport,
-                         TransferHandle* handle) {
-    std::vector<std::uint8_t> chunkBuf;
-    for (const std::uint64_t idx : missingIndices) {
-        if (idx >= manifest.chunks.size()) {
-            if (handle) {
-                handle->fail(Error::make(ErrorCategory::Protocol, ErrorCode::ManifestMismatch,
-                                         "Peer requested out-of-range chunk index"));
-            }
-            if (transport) transport->close();
-            return;
-        }
-        const auto& chunk = manifest.chunks[static_cast<std::size_t>(idx)];
-        chunkBuf.resize(chunk.length);
-        auto readRes = source.readAt(chunk.offset, chunkBuf);
-        if (!readRes || readRes.value() != chunk.length) {
-            if (handle) {
-                handle->fail(Error::make(ErrorCategory::Io, ErrorCode::FileReadFailed,
-                                         "Failed streaming chunk from source file"));
-            }
-            if (transport) transport->close();
-            return;
-        }
-        auto pkt = session.buildChunkPacket(chunk.index, chunkBuf, noise, StreamId{1});
-        if (!pkt) {
-            if (handle) handle->fail(pkt.error());
-            if (transport) transport->close();
-            return;
-        }
-        auto sendRes = transport->sendFrame(StreamId{1}, pkt.value());
-        if (!sendRes) {
-            if (handle) handle->fail(sendRes.error());
-            if (transport) transport->close();
-            return;
-        }
-    }
-}
+struct RxSessionContext {
+    std::unique_ptr<NoiseSession> noise;
+    std::unique_ptr<QtFileBlockStore> store;
+    std::unique_ptr<TransferSession> session;
+    std::unique_ptr<QtTransferObserver> observer;
+    std::optional<LocalChunkIndex> dedupIndex{};
+    std::optional<std::array<std::uint8_t, MultiStreamConstants::kAttachTokenBytes>> attachToken{};
+    TransferHandle* handle{nullptr};
+    QTcpTransportAdapter* controlTransport{nullptr};
+    std::vector<QTcpTransportAdapter*> dataTransports{};
+    QString acceptedTargetDir{};
+    std::string peerAddress{};
+    bool rateSlotHeld{false};
+    bool isBundle{false};
+    bool accepted{false};
+    BundleManifest bundle{};
+    std::size_t bundleFilesDone{0};
+    TransferManifest pendingOffer{};
+    std::uint64_t expectedWireChunks{0};
+    std::uint64_t receivedWireChunks{0};
+};
 
 } // namespace
 
@@ -149,6 +169,8 @@ struct EvBulutNode::Impl {
     SignKeyPair identity;
     QtMonotonicClock clock;
     FastCdcChunker chunker;
+    std::unique_ptr<HandshakeRateLimiter> rateLimiter;
+    std::unique_ptr<StreamAttachRegistry<RxSessionContext>> attachRegistry;
     std::unique_ptr<QUdpDiscoveryAdapter> discovery;
 };
 
@@ -178,7 +200,14 @@ EvBulutNode::EvBulutNode(NodeConfig config,
         if (idRes) {
             impl_->identity = std::move(idRes.value());
         }
+        impl_->attachRegistry =
+            std::make_unique<StreamAttachRegistry<RxSessionContext>>(*impl_->crypto);
     }
+    HandshakeRateLimitPolicy rlPolicy{};
+    rlPolicy.burst = config_.handshakeRateBurst;
+    rlPolicy.tokensPerSec = config_.handshakeRatePerSec;
+    impl_->rateLimiter = std::make_unique<HandshakeRateLimiter>(impl_->clock, rlPolicy);
+
     connect(&server_, &QTcpServer::newConnection, this, &EvBulutNode::onNewConnection);
 }
 
@@ -258,30 +287,64 @@ std::vector<PeerInfo> EvBulutNode::discoveredPeers() const {
 
 void EvBulutNode::onNewConnection() {
     while (QTcpSocket* sock = server_.nextPendingConnection()) {
-        struct RxContext {
-            std::unique_ptr<NoiseSession> noise;
-            std::unique_ptr<QtFileBlockStore> store;
-            std::unique_ptr<TransferSession> session;
-            std::unique_ptr<QtTransferObserver> observer;
-            std::optional<LocalChunkIndex> dedupIndex{};
-            TransferHandle* handle{nullptr};
-            QTcpTransportAdapter* transport{nullptr};
-            QString acceptedTargetDir{};
-            bool isBundle{false};
-            bool accepted{false};
-            BundleManifest bundle{};
-            std::size_t bundleFilesDone{0};
-            TransferManifest pendingOffer{};
-            std::uint64_t expectedWireChunks{0};
-            std::uint64_t receivedWireChunks{0};
-        };
-
-        auto ctx = std::make_shared<RxContext>();
+        const std::string peerAddr = sock->peerAddress().toString().toStdString();
+        auto ctx = std::make_shared<RxSessionContext>();
+        ctx->peerAddress = peerAddr;
         ctx->noise = std::make_unique<NoiseSession>(
             HandshakeRole::Responder,
             *impl_->crypto,
             cloneSignKeyPair(impl_->identity, impl_->crypto->secureWipeFunction()),
             &impl_->clock);
+
+        auto attachedFlag = std::make_shared<bool>(false);
+        auto attachedOwner = std::make_shared<std::shared_ptr<RxSessionContext>>();
+        auto transportHolder = std::make_shared<QTcpTransportAdapter*>(nullptr);
+
+        auto releaseRateSlot = [this, ctx]() {
+            if (ctx->rateSlotHeld && impl_->rateLimiter) {
+                impl_->rateLimiter->release(ctx->peerAddress);
+                ctx->rateSlotHeld = false;
+            }
+        };
+
+        auto closeAllDataStreams = [ctx]() {
+            for (auto* dt : ctx->dataTransports) {
+                if (dt != nullptr) {
+                    dt->close();
+                }
+            }
+            ctx->dataTransports.clear();
+        };
+
+        auto handleChunkFrame = [ctx, closeAllDataStreams](
+                                    std::span<const std::uint8_t> rawFrame,
+                                    QTcpTransportAdapter* activeTransport) {
+            if (!ctx->accepted || !ctx->session) {
+                return;
+            }
+            auto rxRes = ctx->session->receiveChunkPacket(rawFrame, *ctx->noise);
+            if (!rxRes) {
+                if (ctx->handle) ctx->handle->fail(rxRes.error());
+                closeAllDataStreams();
+                if (ctx->controlTransport) ctx->controlTransport->close();
+                if (activeTransport) activeTransport->close();
+                return;
+            }
+            ctx->receivedWireChunks += 1ULL;
+            if (ctx->receivedWireChunks >= ctx->expectedWireChunks) {
+                auto finRes = ctx->session->finalizeReceiver();
+                if (!finRes) {
+                    if (ctx->handle) ctx->handle->fail(finRes.error());
+                    closeAllDataStreams();
+                    if (ctx->controlTransport) ctx->controlTransport->close();
+                    return;
+                }
+                sendControlFrame(ctx->controlTransport, FrameType::ControlComplete);
+                if (ctx->isBundle) {
+                    ctx->bundleFilesDone += 1U;
+                }
+            }
+        };
 
         auto startReceivingCurrentFile = [this, ctx](const QString& targetDir) {
             if (!ctx->store) {
@@ -300,7 +363,6 @@ void EvBulutNode::onNewConnection() {
                 ctx->observer = std::make_unique<QtTransferObserver>(ctx->handle);
             }
 
-            // Ensure empty directories exist for bundle transfers safely inside root
             if (ctx->isBundle && ctx->bundleFilesDone == 0) {
                 const std::filesystem::path rootPath(targetDir.toStdString());
                 std::error_code ec;
@@ -322,7 +384,6 @@ void EvBulutNode::onNewConnection() {
                 impl_->compressor.get(),
                 ctx->isBundle ? nullptr : ctx->observer.get());
 
-            // Zero-trust resume check: load .evbjournal & re-verify persisted chunks on disk
             const auto existingJournal = ctx->store->tryLoadJournalForOffer(
                 ctx->pendingOffer, *impl_->crypto);
 
@@ -331,11 +392,10 @@ void EvBulutNode::onNewConnection() {
                 existingJournal.has_value() ? &(*existingJournal) : nullptr);
             if (!missingRes) {
                 ctx->handle->fail(missingRes.error());
-                ctx->transport->close();
+                ctx->controlTransport->close();
                 return;
             }
 
-            // Persist journal periodically & on pause/shutdown atomically
             const std::string txId = ctx->pendingOffer.transferId;
             ctx->session->setJournalFlushCallback(
                 [store = ctx->store.get(), txId](const TransferJournal& j) {
@@ -343,7 +403,6 @@ void EvBulutNode::onNewConnection() {
                 },
                 config_.journalFlushChunkInterval);
 
-            // Apply cross-file local delta deduplication inside target directory
             if (ctx->dedupIndex.has_value()) {
                 std::vector<std::uint8_t> buf;
                 for (const std::uint64_t idx : missingRes.value()) {
@@ -368,86 +427,164 @@ void EvBulutNode::onNewConnection() {
             ctx->receivedWireChunks = 0;
 
             const auto deltaMsg = ctx->session->buildDeltaBitmap();
-            const auto missingAfterDedup = ctx->session->journal()->missingChunkIndices();
-            ctx->expectedWireChunks = missingAfterDedup.size();
-
-            // Persist updated journal (in case dedup populated chunks)
+            ctx->expectedWireChunks = ctx->session->journal()->missingChunkIndices().size();
             ctx->session->flushJournalNow();
-
-            // If all chunks already present/deduplicated/resumed, commit immediately!
-            if (ctx->expectedWireChunks == 0) {
-                auto deltaBytes = serializeDeltaBitmap(deltaMsg);
-                if (deltaBytes) {
-                    FrameHeader dHdr{};
-                    dHdr.type = FrameType::DeltaBitmap;
-                    auto dWire = encodeFrame(dHdr, deltaBytes.value());
-                    if (dWire) (void)ctx->transport->sendFrame(StreamId{0}, dWire.value());
-                }
-                auto finRes = ctx->session->finalizeReceiver();
-                if (!finRes) {
-                    ctx->handle->fail(finRes.error());
-                    ctx->transport->close();
-                    return;
-                }
-                FrameHeader doneHdr{};
-                doneHdr.type = FrameType::ControlComplete;
-                auto doneWire = encodeFrame(doneHdr, {});
-                if (doneWire) (void)ctx->transport->sendFrame(StreamId{0}, doneWire.value());
-                if (ctx->isBundle) {
-                    ctx->bundleFilesDone += 1U;
-                }
-                return;
-            }
 
             auto deltaBytes = serializeDeltaBitmap(deltaMsg);
             if (!deltaBytes) {
                 ctx->handle->fail(deltaBytes.error());
-                ctx->transport->close();
+                ctx->controlTransport->close();
                 return;
             }
-            FrameHeader deltaHdr{};
-            deltaHdr.type = FrameType::DeltaBitmap;
-            auto deltaWire = encodeFrame(deltaHdr, deltaBytes.value());
-            if (deltaWire) {
-                (void)ctx->transport->sendFrame(StreamId{0}, deltaWire.value());
+            sendControlFrame(ctx->controlTransport, FrameType::DeltaBitmap, deltaBytes.value());
+
+            if (ctx->expectedWireChunks == 0) {
+                auto finRes = ctx->session->finalizeReceiver();
+                if (!finRes) {
+                    ctx->handle->fail(finRes.error());
+                    ctx->controlTransport->close();
+                    return;
+                }
+                sendControlFrame(ctx->controlTransport, FrameType::ControlComplete);
+                if (ctx->isBundle) {
+                    ctx->bundleFilesDone += 1U;
+                }
             }
         };
 
         auto* transport = new QTcpTransportAdapter(
             sock,
-            [this, ctx, startReceivingCurrentFile](std::span<const std::uint8_t> rawFrame) {
+            [this, ctx, attachedFlag, attachedOwner, transportHolder,
+             releaseRateSlot, closeAllDataStreams, handleChunkFrame, startReceivingCurrentFile](
+                std::span<const std::uint8_t> rawFrame) {
                 auto decoded = decodeFrame(rawFrame);
                 if (!decoded) {
-                    if (ctx->transport) ctx->transport->close();
+                    if (*transportHolder) (*transportHolder)->close();
                     return;
                 }
                 const auto& hdr = decoded.value().header;
                 const auto payload = decoded.value().payload;
 
-                if (hdr.type == FrameType::HandshakeInit) {
-                    auto msg2 = ctx->noise->handleInitiatorHelloAndReply(payload);
-                    if (!msg2) {
-                        ctx->transport->close();
+                // Fast path for attached parallel TCP data sockets
+                if (*attachedFlag) {
+                    if (hdr.type == FrameType::ChunkData && *attachedOwner) {
+                        auto owner = *attachedOwner;
+                        auto rxRes = owner->session->receiveChunkPacket(rawFrame, *owner->noise);
+                        if (!rxRes) {
+                            if (owner->handle) owner->handle->fail(rxRes.error());
+                            if (*transportHolder) (*transportHolder)->close();
+                            if (owner->controlTransport) owner->controlTransport->close();
+                            return;
+                        }
+                        owner->receivedWireChunks += 1ULL;
+                        if (owner->receivedWireChunks >= owner->expectedWireChunks) {
+                            auto finRes = owner->session->finalizeReceiver();
+                            if (!finRes) {
+                                if (owner->handle) owner->handle->fail(finRes.error());
+                                if (owner->controlTransport) owner->controlTransport->close();
+                                return;
+                            }
+                            sendControlFrame(owner->controlTransport, FrameType::ControlComplete);
+                            if (owner->isBundle) {
+                                owner->bundleFilesDone += 1U;
+                            }
+                        }
+                    }
+                    return;
+                }
+
+                // Parallel data socket binding via constant-time attach token
+                if (hdr.type == FrameType::StreamAttach) {
+                    if (payload.size() != kStreamAttachPayloadBytes || !impl_->attachRegistry) {
+                        if (*transportHolder) (*transportHolder)->close();
                         return;
                     }
-                    FrameHeader replyHdr{};
-                    replyHdr.type = FrameType::HandshakeResp;
-                    auto wire = encodeFrame(replyHdr, msg2.value());
-                    if (wire) (void)ctx->transport->sendFrame(StreamId{0}, wire.value());
+                    auto owner = impl_->attachRegistry->find(
+                        payload.first(MultiStreamConstants::kAttachTokenBytes));
+                    if (!owner) {
+                        if (*transportHolder) (*transportHolder)->close();
+                        return;
+                    }
+                    *attachedFlag = true;
+                    *attachedOwner = owner;
+                    if (*transportHolder) {
+                        (*transportHolder)->setSocketBufferTargets(
+                            BackpressureConstants::kMinSocketBufferBytes,
+                            BackpressureConstants::kMaxSocketBufferBytes);
+                        owner->dataTransports.push_back(*transportHolder);
+                    }
+                    return;
+                }
+
+                if (hdr.type == FrameType::HandshakeInit) {
+                    impl_->rateLimiter->pruneStale();
+                    if (!impl_->rateLimiter->tryAcquire(ctx->peerAddress)) {
+                        emit errorOccurred(QStringLiteral("Handshake rate limit exceeded"));
+                        if (*transportHolder) (*transportHolder)->close();
+                        return;
+                    }
+                    ctx->rateSlotHeld = true;
+
+                    auto msg2 = ctx->noise->handleInitiatorHelloAndReply(payload);
+                    if (!msg2) {
+                        releaseRateSlot();
+                        if (*transportHolder) (*transportHolder)->close();
+                        return;
+                    }
+                    sendControlFrame(ctx->controlTransport, FrameType::HandshakeResp, msg2.value());
                     return;
                 }
 
                 if (hdr.type == FrameType::HandshakeFinish) {
-                    if (!ctx->noise->handleInitiatorFinish(payload)) {
-                        ctx->transport->close();
+                    auto fin = ctx->noise->handleInitiatorFinish(payload);
+                    releaseRateSlot();
+                    if (!fin) {
+                        if (*transportHolder) (*transportHolder)->close();
+                        return;
                     }
+                    auto tokRes = ctx->noise->deriveStreamAttachToken();
+                    if (tokRes && impl_->attachRegistry) {
+                        ctx->attachToken = tokRes.value();
+                        impl_->attachRegistry->registerSession(*ctx->attachToken, ctx);
+                    }
+                    return;
+                }
+
+                if (hdr.type == FrameType::ControlRekey && ctx->noise->isEstablished()) {
+                    if (payload.size() == ProtocolConstants::kBytesPerWord64) {
+                        const std::uint64_t nextEpoch = wire_le::readU64(payload.data());
+                        if (!ctx->noise->rekeyToEpoch(nextEpoch)) {
+                            closeAllDataStreams();
+                            if (*transportHolder) (*transportHolder)->close();
+                        }
+                    }
+                    return;
+                }
+
+                if (hdr.type == FrameType::ControlPause && ctx->session) {
+                    ctx->session->pause();
+                    return;
+                }
+
+                if (hdr.type == FrameType::ControlResume && ctx->session) {
+                    ctx->session->resume();
+                    return;
+                }
+
+                if (hdr.type == FrameType::ControlCancel) {
+                    if (ctx->session) ctx->session->cancel();
+                    if (ctx->attachToken && impl_->attachRegistry) {
+                        impl_->attachRegistry->unregisterToken(*ctx->attachToken);
+                    }
+                    closeAllDataStreams();
+                    if (*transportHolder) (*transportHolder)->close();
                     return;
                 }
 
                 if (hdr.type == FrameType::BundleOffer && ctx->noise->isEstablished()) {
                     auto bundleRes = deserializeBundleManifest(payload);
                     if (!bundleRes) {
-                        ctx->transport->close();
+                        if (*transportHolder) (*transportHolder)->close();
                         return;
                     }
                     ctx->isBundle = true;
@@ -464,15 +601,12 @@ void EvBulutNode::onNewConnection() {
                             ctx->store = std::make_unique<QtFileBlockStore>(
                                 std::filesystem::path(targetDir.toStdString()),
                                 config_.caseCollisionPolicy);
-                            // Create all bundle directories (including empty ones) immediately
                             const std::filesystem::path rootPath(targetDir.toStdString());
                             std::error_code ec;
                             std::filesystem::create_directories(rootPath, ec);
                             for (const auto& relDir : ctx->bundle.directories) {
                                 auto safeDir = resolveSafelyInsideRoot(rootPath, relDir);
-                                if (safeDir) {
-                                    std::filesystem::create_directories(safeDir.value(), ec);
-                                }
+                                if (safeDir) std::filesystem::create_directories(safeDir.value(), ec);
                             }
                             ctx->handle = new TransferHandle(
                                 QString::fromStdString(ctx->bundle.bundleId),
@@ -480,19 +614,16 @@ void EvBulutNode::onNewConnection() {
                                 this);
                             ctx->observer = std::make_unique<QtTransferObserver>(ctx->handle);
                             ctx->accepted = true;
-
-                            FrameHeader ackHdr{};
-                            ackHdr.type = FrameType::ChunkAck;
-                            auto ackWire = encodeFrame(ackHdr, {});
-                            if (ackWire) (void)ctx->transport->sendFrame(StreamId{0}, ackWire.value());
+                            sendControlFrame(ctx->controlTransport, FrameType::ChunkAck);
                             return ctx->handle;
                         },
-                        [ctx]() {
-                            FrameHeader cancelHdr{};
-                            cancelHdr.type = FrameType::ControlCancel;
-                            auto wire = encodeFrame(cancelHdr, {});
-                            if (wire && ctx->transport) (void)ctx->transport->sendFrame(StreamId{0}, wire.value());
-                            if (ctx->transport) ctx->transport->close();
+                        [this, ctx, closeAllDataStreams]() {
+                            sendControlFrame(ctx->controlTransport, FrameType::ControlCancel);
+                            if (ctx->attachToken && impl_->attachRegistry) {
+                                impl_->attachRegistry->unregisterToken(*ctx->attachToken);
+                            }
+                            closeAllDataStreams();
+                            if (ctx->controlTransport) ctx->controlTransport->close();
                         },
                         this);
                     emit incomingOffer(offer);
@@ -502,7 +633,7 @@ void EvBulutNode::onNewConnection() {
                 if (hdr.type == FrameType::OfferManifest && ctx->noise->isEstablished()) {
                     auto offerRes = deserializeTransferManifest(payload);
                     if (!offerRes) {
-                        ctx->transport->close();
+                        if (*transportHolder) (*transportHolder)->close();
                         return;
                     }
                     ctx->pendingOffer = std::move(offerRes.value());
@@ -522,52 +653,53 @@ void EvBulutNode::onNewConnection() {
                             startReceivingCurrentFile(targetDir);
                             return ctx->handle;
                         },
-                        [ctx]() {
-                            FrameHeader cancelHdr{};
-                            cancelHdr.type = FrameType::ControlCancel;
-                            auto wire = encodeFrame(cancelHdr, {});
-                            if (wire && ctx->transport) (void)ctx->transport->sendFrame(StreamId{0}, wire.value());
-                            if (ctx->transport) ctx->transport->close();
+                        [this, ctx, closeAllDataStreams]() {
+                            sendControlFrame(ctx->controlTransport, FrameType::ControlCancel);
+                            if (ctx->attachToken && impl_->attachRegistry) {
+                                impl_->attachRegistry->unregisterToken(*ctx->attachToken);
+                            }
+                            closeAllDataStreams();
+                            if (ctx->controlTransport) ctx->controlTransport->close();
                         },
                         this);
                     emit incomingOffer(offer);
                     return;
                 }
 
-                if (hdr.type == FrameType::ChunkData && ctx->accepted && ctx->session) {
-                    auto rxRes = ctx->session->receiveChunkPacket(rawFrame, *ctx->noise);
-                    if (!rxRes) {
-                        if (ctx->handle) ctx->handle->fail(rxRes.error());
-                        ctx->transport->close();
-                        return;
-                    }
-                    ctx->receivedWireChunks += 1ULL;
-                    if (ctx->receivedWireChunks >= ctx->expectedWireChunks) {
-                        auto finRes = ctx->session->finalizeReceiver();
-                        if (!finRes) {
-                            if (ctx->handle) ctx->handle->fail(finRes.error());
-                            ctx->transport->close();
-                            return;
-                        }
-                        FrameHeader doneHdr{};
-                        doneHdr.type = FrameType::ControlComplete;
-                        auto doneWire = encodeFrame(doneHdr, {});
-                        if (doneWire) (void)ctx->transport->sendFrame(StreamId{0}, doneWire.value());
-
-                        if (ctx->isBundle) {
-                            ctx->bundleFilesDone += 1U;
-                        }
-                    }
+                if (hdr.type == FrameType::ChunkData) {
+                    handleChunkFrame(rawFrame, *transportHolder);
                     return;
                 }
 
                 if (hdr.type == FrameType::BundleComplete && ctx->isBundle && ctx->handle) {
                     ctx->handle->setState(TransferState::Completed);
+                    if (ctx->attachToken && impl_->attachRegistry) {
+                        impl_->attachRegistry->unregisterToken(*ctx->attachToken);
+                    }
+                    closeAllDataStreams();
                 }
             },
-            nullptr,
+            [this, ctx, attachedFlag, releaseRateSlot, closeAllDataStreams]() {
+                if (*attachedFlag) {
+                    return;
+                }
+                releaseRateSlot();
+                if (ctx->session && ctx->session->state() == TransferState::Transferring) {
+                    ctx->session->flushJournalNow();
+                }
+                if (ctx->attachToken && impl_->attachRegistry) {
+                    impl_->attachRegistry->unregisterToken(*ctx->attachToken);
+                }
+                closeAllDataStreams();
+            },
             this);
-        ctx->transport = transport;
+
+        *transportHolder = transport;
+        ctx->controlTransport = transport;
+        transport->setIdleTimeout(config_.idleTimeout);
+        transport->setSocketBufferTargets(
+            BackpressureConstants::kMinSocketBufferBytes,
+            BackpressureConstants::kMaxSocketBufferBytes);
     }
 }
 
@@ -613,7 +745,14 @@ TransferHandle* EvBulutNode::sendFileToEndpoint(const QString& host,
 
     const std::string relPath = (wireRelativePath.isEmpty() ? info.fileName() : wireRelativePath).toStdString();
 
+    struct SenderStream {
+        StreamId streamId{1};
+        QTcpTransportAdapter* transport{nullptr};
+    };
+
     struct TxContext {
+        QString host{};
+        std::uint16_t port{0};
         QString localPath{};
         std::string wirePath{};
         std::shared_ptr<QtFileByteSource> source;
@@ -622,11 +761,17 @@ TransferHandle* EvBulutNode::sendFileToEndpoint(const QString& host,
         std::shared_ptr<TransferSession> session;
         std::unique_ptr<QtTransferObserver> observer;
         TransferManifest manifest{};
-        QTcpTransportAdapter* transport{nullptr};
+        ChunkWorkQueue workQueue{};
+        QTcpTransportAdapter* controlTransport{nullptr};
+        std::vector<SenderStream> streams{};
         TransferHandle* handle{nullptr};
+        bool paused{false};
+        bool cancelled{false};
     };
 
     auto ctx = std::make_shared<TxContext>();
+    ctx->host = host;
+    ctx->port = port;
     ctx->localPath = localFilePath;
     ctx->wirePath = relPath;
     ctx->handle = handle;
@@ -647,18 +792,150 @@ TransferHandle* EvBulutNode::sendFileToEndpoint(const QString& host,
         impl_->compressor.get(),
         ctx->observer.get());
 
+    auto closeDataStreams = [ctx]() {
+        for (auto& st : ctx->streams) {
+            if (st.transport != nullptr && st.transport != ctx->controlTransport) {
+                st.transport->close();
+            }
+        }
+        ctx->streams.clear();
+    };
+
+    auto pumpStream = [ctx, closeDataStreams](SenderStream st) {
+        if (ctx->paused || ctx->cancelled || !st.transport || !st.transport->isOpen()) {
+            return;
+        }
+        const std::uint64_t highWater = computeHighWaterMark(*ctx->session);
+        std::vector<std::uint8_t> chunkBuf;
+
+        while (!ctx->paused && !ctx->cancelled &&
+               st.transport->isOpen() &&
+               st.transport->bytesToWrite() < highWater) {
+            const auto nextOpt = ctx->workQueue.pop();
+            if (!nextOpt.has_value()) {
+                break;
+            }
+            const std::uint64_t idx = *nextOpt;
+            if (idx >= ctx->manifest.chunks.size()) {
+                continue;
+            }
+
+            // Live epoch-synchronized rekey when RFC/NIST thresholds trigger
+            if (ctx->noise->needsRekey()) {
+                const std::uint64_t nextEpoch = ctx->noise->currentKeyEpoch() + 1ULL;
+                std::array<std::uint8_t, ProtocolConstants::kBytesPerWord64> epochPayload{};
+                wire_le::writeU64(epochPayload.data(), nextEpoch);
+                sendControlFrame(ctx->controlTransport, FrameType::ControlRekey, epochPayload);
+                (void)ctx->noise->rekeyToEpoch(nextEpoch);
+            }
+
+            const auto& chunk = ctx->manifest.chunks[static_cast<std::size_t>(idx)];
+            chunkBuf.resize(chunk.length);
+            auto readRes = ctx->source->readAt(chunk.offset, chunkBuf);
+            if (!readRes || readRes.value() != chunk.length) {
+                ctx->handle->fail(Error::make(ErrorCategory::Io, ErrorCode::FileReadFailed,
+                                               "Failed streaming chunk from source file"));
+                closeDataStreams();
+                if (ctx->controlTransport) ctx->controlTransport->close();
+                return;
+            }
+            auto pkt = ctx->session->buildChunkPacket(chunk.index, chunkBuf, *ctx->noise, st.streamId);
+            if (!pkt) {
+                ctx->handle->fail(pkt.error());
+                closeDataStreams();
+                if (ctx->controlTransport) ctx->controlTransport->close();
+                return;
+            }
+            auto sendRes = st.transport->sendFrame(st.streamId, pkt.value());
+            if (!sendRes) {
+                ctx->workQueue.requeueFront(idx);
+                break;
+            }
+        }
+    };
+
+    auto pumpAllStreams = [ctx, pumpStream]() {
+        for (const auto& st : ctx->streams) {
+            pumpStream(st);
+        }
+    };
+
+    auto startParallelStreams = [this, ctx, pumpStream](const std::vector<std::uint64_t>& missing) {
+        ctx->workQueue.reset(missing);
+        ctx->streams.clear();
+        if (missing.empty()) {
+            return;
+        }
+
+        const std::uint32_t targetStreams =
+            chooseStreamCount(config_.maxParallelStreams, ctx->manifest.totalBytes, missing.size());
+
+        // Stream 1 reuses the established control TCP connection with zero extra RTT
+        SenderStream primary{StreamId{1}, ctx->controlTransport};
+        ctx->streams.push_back(primary);
+        connect(ctx->controlTransport, &QTcpTransportAdapter::writeBufferDrained,
+                this, [pumpStream, primary](qint64) { pumpStream(primary); });
+        pumpStream(primary);
+
+        // Streams 2..N open parallel TCP sockets and bind via authenticated StreamAttach
+        if (targetStreams <= 1U) {
+            return;
+        }
+        auto tokRes = ctx->noise->deriveStreamAttachToken();
+        if (!tokRes) {
+            return;
+        }
+        const auto token = tokRes.value();
+
+        for (std::uint32_t s = 2U; s <= targetStreams; ++s) {
+            auto* dataSock = new QTcpSocket(this);
+            auto* dataTransport = new QTcpTransportAdapter(dataSock, nullptr, nullptr, this);
+            dataTransport->setIdleTimeout(config_.idleTimeout);
+            dataTransport->setSocketBufferTargets(
+                BackpressureConstants::kMaxSocketBufferBytes,
+                BackpressureConstants::kMinSocketBufferBytes);
+            SenderStream aux{StreamId{s}, dataTransport};
+            ctx->streams.push_back(aux);
+
+            connect(dataTransport, &QTcpTransportAdapter::writeBufferDrained,
+                    this, [pumpStream, aux](qint64) { pumpStream(aux); });
+
+            connect(dataSock, &QTcpSocket::connected, this, [token, aux, pumpStream]() {
+                std::array<std::uint8_t, kStreamAttachPayloadBytes> attachPayload{};
+                std::memcpy(attachPayload.data(), token.data(), token.size());
+                wire_le::writeU32(attachPayload.data() + token.size(), aux.streamId.value);
+                sendControlFrame(aux.transport, FrameType::StreamAttach, attachPayload);
+                pumpStream(aux);
+            });
+            dataSock->connectToHost(ctx->host, ctx->port);
+        }
+    };
+
     handle->setControlCallbacks(
-        [ctx]() { if (ctx->session) ctx->session->pause(); },
-        [ctx]() { if (ctx->session) ctx->session->resume(); },
         [ctx]() {
+            ctx->paused = true;
+            if (ctx->session) ctx->session->pause();
+            sendControlFrame(ctx->controlTransport, FrameType::ControlPause);
+        },
+        [ctx, pumpAllStreams]() {
+            ctx->paused = false;
+            if (ctx->session) ctx->session->resume();
+            sendControlFrame(ctx->controlTransport, FrameType::ControlResume);
+            pumpAllStreams();
+        },
+        [ctx, closeDataStreams]() {
+            ctx->cancelled = true;
+            ctx->workQueue.clear();
             if (ctx->session) ctx->session->cancel();
-            if (ctx->transport) ctx->transport->close();
+            sendControlFrame(ctx->controlTransport, FrameType::ControlCancel);
+            closeDataStreams();
+            if (ctx->controlTransport) ctx->controlTransport->close();
         });
 
     auto* sock = new QTcpSocket(this);
     auto* transport = new QTcpTransportAdapter(
         sock,
-        [this, ctx](std::span<const std::uint8_t> rawFrame) {
+        [this, ctx, startParallelStreams, closeDataStreams](std::span<const std::uint8_t> rawFrame) {
             auto decoded = decodeFrame(rawFrame);
             if (!decoded) return;
             const auto& hdr = decoded.value().header;
@@ -668,19 +945,16 @@ TransferHandle* EvBulutNode::sendFileToEndpoint(const QString& host,
                 auto msg3 = ctx->noise->handleResponderReplyAndFinish(payload);
                 if (!msg3) {
                     ctx->handle->fail(msg3.error());
-                    ctx->transport->close();
+                    ctx->controlTransport->close();
                     return;
                 }
                 ctx->handle->setVerificationCode(
                     QString::fromStdString(ctx->noise->verificationCode()));
 
-                FrameHeader finHdr{};
-                finHdr.type = FrameType::HandshakeFinish;
-                auto finWire = encodeFrame(finHdr, msg3.value());
-                if (finWire) (void)ctx->transport->sendFrame(StreamId{0}, finWire.value());
-
+                sendControlFrame(ctx->controlTransport, FrameType::HandshakeFinish, msg3.value());
                 sendOfferForFile(ctx->source, ctx->session, ctx->wirePath, ctx->localPath,
-                                 config_.streamReadBufferBytes, ctx->transport, ctx->handle, ctx->manifest);
+                                 config_.streamReadBufferBytes, ctx->controlTransport,
+                                 ctx->handle, ctx->manifest);
                 return;
             }
 
@@ -688,58 +962,56 @@ TransferHandle* EvBulutNode::sendFileToEndpoint(const QString& host,
                 auto deltaRes = deserializeDeltaBitmap(payload);
                 if (!deltaRes) {
                     ctx->handle->fail(deltaRes.error());
-                    ctx->transport->close();
+                    closeDataStreams();
+                    ctx->controlTransport->close();
                     return;
                 }
                 auto missingRes = TransferJournal::decodeMissingIndices(
                     deltaRes.value().totalChunks, deltaRes.value().missingBits);
                 if (!missingRes) {
                     ctx->handle->fail(missingRes.error());
-                    ctx->transport->close();
+                    closeDataStreams();
+                    ctx->controlTransport->close();
                     return;
                 }
-                streamMissingChunks(missingRes.value(), ctx->manifest, *ctx->source,
-                                    *ctx->session, *ctx->noise, ctx->transport, ctx->handle);
-                return;
-            }
-
-            if (hdr.type == FrameType::ChunkAck) {
-                // Backward-compatibility: send all chunks
-                std::vector<std::uint64_t> all(ctx->manifest.chunks.size());
-                for (std::uint64_t i = 0; i < ctx->manifest.chunks.size(); ++i) all[static_cast<std::size_t>(i)] = i;
-                streamMissingChunks(all, ctx->manifest, *ctx->source,
-                                    *ctx->session, *ctx->noise, ctx->transport, ctx->handle);
+                startParallelStreams(missingRes.value());
                 return;
             }
 
             if (hdr.type == FrameType::ControlComplete) {
+                ctx->workQueue.clear();
                 ctx->source->close();
                 ctx->handle->setState(TransferState::Completed);
-                ctx->transport->close();
+                closeDataStreams();
+                ctx->controlTransport->close();
                 return;
             }
 
             if (hdr.type == FrameType::ControlCancel) {
+                ctx->cancelled = true;
+                ctx->workQueue.clear();
                 ctx->source->close();
                 ctx->handle->setState(TransferState::Cancelled);
-                ctx->transport->close();
+                closeDataStreams();
+                ctx->controlTransport->close();
             }
         },
         nullptr,
         this);
-    ctx->transport = transport;
+    ctx->controlTransport = transport;
+    transport->setIdleTimeout(config_.idleTimeout);
+    transport->setSocketBufferTargets(
+        BackpressureConstants::kMaxSocketBufferBytes,
+        BackpressureConstants::kMinSocketBufferBytes);
 
     connect(sock, &QTcpSocket::connected, this, [ctx]() {
         auto msg1 = ctx->noise->createInitiatorHello();
         if (!msg1) {
             ctx->handle->fail(msg1.error());
-            ctx->transport->close();
+            ctx->controlTransport->close();
             return;
         }
-        FrameHeader hdr{};
-        hdr.type = FrameType::HandshakeInit;
-        auto wire = encodeFrame(hdr, msg1.value());
-        if (wire) (void)ctx->transport->sendFrame(StreamId{0}, wire.value());
+        sendControlFrame(ctx->controlTransport, FrameType::HandshakeInit, msg1.value());
     });
 
     sock->connectToHost(host, port);
@@ -770,10 +1042,12 @@ TransferHandle* EvBulutNode::sendPathToEndpoint(const QString& host,
         std::unique_ptr<NoiseSession> noise;
         std::unique_ptr<QtFileBlockStore> dummyStore;
         std::shared_ptr<TransferSession> session;
-        std::unique_ptr<QtTransferObserver> observer;
         TransferManifest manifest{};
+        ChunkWorkQueue workQueue{};
         QTcpTransportAdapter* transport{nullptr};
         TransferHandle* handle{nullptr};
+        bool paused{false};
+        bool cancelled{false};
     };
 
     auto ctx = std::make_shared<BundleTxContext>();
@@ -786,14 +1060,43 @@ TransferHandle* EvBulutNode::sendPathToEndpoint(const QString& host,
         cloneSignKeyPair(impl_->identity, impl_->crypto->secureWipeFunction()),
         &impl_->clock);
     ctx->dummyStore = std::make_unique<QtFileBlockStore>(std::filesystem::path("."));
-    ctx->observer = std::make_unique<QtTransferObserver>(handle);
+
+    auto pumpBundle = [ctx]() {
+        if (ctx->paused || ctx->cancelled || !ctx->transport || !ctx->transport->isOpen() || !ctx->session) {
+            return;
+        }
+        const std::uint64_t highWater = computeHighWaterMark(*ctx->session);
+        std::vector<std::uint8_t> chunkBuf;
+        while (!ctx->paused && !ctx->cancelled &&
+               ctx->transport->isOpen() &&
+               ctx->transport->bytesToWrite() < highWater) {
+            const auto nextOpt = ctx->workQueue.pop();
+            if (!nextOpt.has_value()) break;
+            const auto& chunk = ctx->manifest.chunks[static_cast<std::size_t>(*nextOpt)];
+            chunkBuf.resize(chunk.length);
+            auto readRes = ctx->source->readAt(chunk.offset, chunkBuf);
+            if (!readRes || readRes.value() != chunk.length) {
+                ctx->handle->fail(Error::make(ErrorCategory::Io, ErrorCode::FileReadFailed,
+                                               "Failed reading bundle chunk"));
+                ctx->transport->close();
+                return;
+            }
+            auto pkt = ctx->session->buildChunkPacket(chunk.index, chunkBuf, *ctx->noise, StreamId{1});
+            if (!pkt) {
+                ctx->handle->fail(pkt.error());
+                ctx->transport->close();
+                return;
+            }
+            if (!ctx->transport->sendFrame(StreamId{1}, pkt.value())) {
+                ctx->workQueue.requeueFront(*nextOpt);
+                break;
+            }
+        }
+    };
 
     auto sendNextFile = [this, ctx]() {
         if (ctx->currentIndex >= ctx->scan.files.size()) {
-            FrameHeader doneHdr{};
-            doneHdr.type = FrameType::BundleComplete;
-            auto doneWire = encodeFrame(doneHdr, {});
-            if (doneWire) (void)ctx->transport->sendFrame(StreamId{0}, doneWire.value());
+            sendControlFrame(ctx->transport, FrameType::BundleComplete);
             ctx->source->close();
             ctx->handle->setState(TransferState::Completed);
             ctx->transport->close();
@@ -814,10 +1117,27 @@ TransferHandle* EvBulutNode::sendPathToEndpoint(const QString& host,
                          config_.streamReadBufferBytes, ctx->transport, ctx->handle, ctx->manifest);
     };
 
+    handle->setControlCallbacks(
+        [ctx]() {
+            ctx->paused = true;
+            sendControlFrame(ctx->transport, FrameType::ControlPause);
+        },
+        [ctx, pumpBundle]() {
+            ctx->paused = false;
+            sendControlFrame(ctx->transport, FrameType::ControlResume);
+            pumpBundle();
+        },
+        [ctx]() {
+            ctx->cancelled = true;
+            ctx->workQueue.clear();
+            sendControlFrame(ctx->transport, FrameType::ControlCancel);
+            ctx->transport->close();
+        });
+
     auto* sock = new QTcpSocket(this);
     auto* transport = new QTcpTransportAdapter(
         sock,
-        [ctx, sendNextFile](std::span<const std::uint8_t> rawFrame) {
+        [ctx, sendNextFile, pumpBundle](std::span<const std::uint8_t> rawFrame) {
             auto decoded = decodeFrame(rawFrame);
             if (!decoded) return;
             const auto& hdr = decoded.value().header;
@@ -833,21 +1153,14 @@ TransferHandle* EvBulutNode::sendPathToEndpoint(const QString& host,
                 ctx->handle->setVerificationCode(
                     QString::fromStdString(ctx->noise->verificationCode()));
 
-                FrameHeader finHdr{};
-                finHdr.type = FrameType::HandshakeFinish;
-                auto finWire = encodeFrame(finHdr, msg3.value());
-                if (finWire) (void)ctx->transport->sendFrame(StreamId{0}, finWire.value());
-
+                sendControlFrame(ctx->transport, FrameType::HandshakeFinish, msg3.value());
                 auto bBytes = serializeBundleManifest(ctx->scan.manifest);
                 if (!bBytes) {
                     ctx->handle->fail(bBytes.error());
                     ctx->transport->close();
                     return;
                 }
-                FrameHeader bHdr{};
-                bHdr.type = FrameType::BundleOffer;
-                auto bWire = encodeFrame(bHdr, bBytes.value());
-                if (bWire) (void)ctx->transport->sendFrame(StreamId{0}, bWire.value());
+                sendControlFrame(ctx->transport, FrameType::BundleOffer, bBytes.value());
                 return;
             }
 
@@ -870,8 +1183,8 @@ TransferHandle* EvBulutNode::sendPathToEndpoint(const QString& host,
                     ctx->transport->close();
                     return;
                 }
-                streamMissingChunks(missingRes.value(), ctx->manifest, *ctx->source,
-                                    *ctx->session, *ctx->noise, ctx->transport, ctx->handle);
+                ctx->workQueue.reset(missingRes.value());
+                pumpBundle();
                 return;
             }
 
@@ -883,6 +1196,8 @@ TransferHandle* EvBulutNode::sendPathToEndpoint(const QString& host,
             }
 
             if (hdr.type == FrameType::ControlCancel) {
+                ctx->cancelled = true;
+                ctx->workQueue.clear();
                 ctx->source->close();
                 ctx->handle->setState(TransferState::Cancelled);
                 ctx->transport->close();
@@ -891,6 +1206,10 @@ TransferHandle* EvBulutNode::sendPathToEndpoint(const QString& host,
         nullptr,
         this);
     ctx->transport = transport;
+    transport->setIdleTimeout(config_.idleTimeout);
+
+    connect(transport, &QTcpTransportAdapter::writeBufferDrained,
+            this, [pumpBundle](qint64) { pumpBundle(); });
 
     connect(sock, &QTcpSocket::connected, this, [ctx]() {
         auto msg1 = ctx->noise->createInitiatorHello();
@@ -899,10 +1218,7 @@ TransferHandle* EvBulutNode::sendPathToEndpoint(const QString& host,
             ctx->transport->close();
             return;
         }
-        FrameHeader hdr{};
-        hdr.type = FrameType::HandshakeInit;
-        auto wire = encodeFrame(hdr, msg1.value());
-        if (wire) (void)ctx->transport->sendFrame(StreamId{0}, wire.value());
+        sendControlFrame(ctx->transport, FrameType::HandshakeInit, msg1.value());
     });
 
     sock->connectToHost(host, port);

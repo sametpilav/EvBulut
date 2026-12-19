@@ -31,6 +31,10 @@ struct NodeConfig {
     CaseCollisionPolicy caseCollisionPolicy{CaseCollisionPolicy::AutoSuffix};
     std::size_t journalFlushChunkInterval{JournalConstants::kDefaultFlushChunkInterval};
     std::size_t streamReadBufferBytes{StreamingConstants::kDefaultReadBufferBytes};
+    std::uint32_t maxParallelStreams{MultiStreamConstants::kDefaultMaxParallelStreams};
+    Seconds idleTimeout{SecurityLimits::kIdleTimeout};
+    std::uint32_t handshakeRateBurst{SecurityLimits::kDefaultHandshakeRateBurst};
+    double handshakeRatePerSec{SecurityLimits::kDefaultHandshakeRatePerSec};
 
     [[nodiscard]] static NodeConfig defaults() { return NodeConfig{}; }
     [[nodiscard]] NodeConfig& withDeviceName(QString name) { deviceName = std::move(name); return *this; }
@@ -43,12 +47,20 @@ struct NodeConfig {
     [[nodiscard]] NodeConfig& withCaseCollisionPolicy(CaseCollisionPolicy policy) { caseCollisionPolicy = policy; return *this; }
     [[nodiscard]] NodeConfig& withJournalFlushInterval(std::size_t chunks) { journalFlushChunkInterval = chunks; return *this; }
     [[nodiscard]] NodeConfig& withStreamReadBufferBytes(std::size_t bytes) { streamReadBufferBytes = bytes; return *this; }
+    [[nodiscard]] NodeConfig& withMaxParallelStreams(std::uint32_t streams) { maxParallelStreams = streams; return *this; }
+    [[nodiscard]] NodeConfig& withIdleTimeout(Seconds timeout) { idleTimeout = timeout; return *this; }
+    [[nodiscard]] NodeConfig& withHandshakeRateLimit(std::uint32_t burst, double perSec) {
+        handshakeRateBurst = burst;
+        handshakeRatePerSec = perSec;
+        return *this;
+    }
 };
 
 // High-level 5-line quickstart Qt 6.8 facade for EvBulut LAN file & folder transfers.
 // Handles Noise_XX handshake, O(maxChunk) streaming FastCDC, BLAKE3 Merkle verification,
 // adaptive Shannon-gated Zstd compression, persistent CRC32C .evbjournal resume,
-// wire DeltaBitmap deduplication, path sanitization, and atomic durable commits.
+// wire DeltaBitmap deduplication, BDP-tuned parallel TCP striping with backpressure,
+// live ControlRekey, HandshakeRateLimiter DoS defense, and pause/resume/cancel control.
 class EvBulutNode : public QObject {
     Q_OBJECT
 public:
@@ -64,18 +76,15 @@ public:
     [[nodiscard]] std::uint16_t listeningPort() const noexcept;
     [[nodiscard]] std::vector<PeerInfo> discoveredPeers() const;
 
-    // Streams a single file to host:port using bounded O(maxChunk) RAM + DeltaBitmap + Zstd.
     TransferHandle* sendFileToEndpoint(const QString& host,
                                        std::uint16_t port,
                                        const QString& localFilePath,
                                        const QString& wireRelativePath = {});
 
-    // Streams a single file OR entire nested folder tree (preserving empty directories).
     TransferHandle* sendPathToEndpoint(const QString& host,
                                        std::uint16_t port,
                                        const QString& localPath);
 
-    // Convenience overloads targeting an already-discovered LAN peer.
     TransferHandle* sendFile(const QString& peerId,
                              const QString& localFilePath);
     TransferHandle* sendPath(const QString& peerId,

@@ -12,6 +12,7 @@ set(EVBULUT_CORE_SOURCES
     src/math/merkle_tree.cpp
     src/math/gf256_rs_fec.cpp
     src/security/noise_session.cpp
+    src/security/handshake_rate_limiter.cpp
     src/transport/bdp_controller.cpp
 )
 
