@@ -1,0 +1,11 @@
+.git/
+.deps/
+build/
+build-*/
+out/
+install/
+vcpkg_installed/
+.vs/
+.vscode/
+.idea/
+.cache/

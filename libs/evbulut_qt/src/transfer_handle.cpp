@@ -1,0 +1,98 @@
+#include "evbulut/qt/transfer_handle.hpp"
+
+namespace evbulut::qt {
+
+TransferHandle::TransferHandle(QString transferId,
+                               QString verificationCode,
+                               QObject* parent)
+    : QObject(parent),
+      transferId_(std::move(transferId)),
+      verificationCode_(std::move(verificationCode)) {}
+
+void TransferHandle::setVerificationCode(QString code) {
+    verificationCode_ = std::move(code);
+    emit verificationCodeReady(verificationCode_);
+}
+
+void TransferHandle::setState(TransferState next) {
+    if (state_ == next) {
+        return;
+    }
+    state_ = next;
+    emit stateChanged(state_);
+    if (state_ == TransferState::Completed) {
+        emit completed();
+    }
+}
+
+void TransferHandle::setProgress(const TransferProgress& progress) {
+    progress_ = progress;
+    emit progressChanged(progress_);
+}
+
+void TransferHandle::fail(const Error& error) {
+    state_ = TransferState::Failed;
+    emit stateChanged(state_);
+    emit failed(QString::fromStdString(error.message));
+}
+
+void TransferHandle::setControlCallbacks(std::function<void()> onPause,
+                                         std::function<void()> onResume,
+                                         std::function<void()> onCancel) {
+    onPause_ = std::move(onPause);
+    onResume_ = std::move(onResume);
+    onCancel_ = std::move(onCancel);
+}
+
+void TransferHandle::pause() {
+    if (onPause_) {
+        onPause_();
+    }
+}
+
+void TransferHandle::resume() {
+    if (onResume_) {
+        onResume_();
+    }
+}
+
+void TransferHandle::cancel() {
+    if (onCancel_) {
+        onCancel_();
+    }
+}
+
+IncomingTransfer::IncomingTransfer(QString transferId,
+                                   QString relativePath,
+                                   std::uint64_t totalBytes,
+                                   QString verificationCode,
+                                   std::function<TransferHandle*(const QString& targetDir)> onAccept,
+                                   std::function<void()> onReject,
+                                   QObject* parent)
+    : QObject(parent),
+      transferId_(std::move(transferId)),
+      relativePath_(std::move(relativePath)),
+      totalBytes_(totalBytes),
+      verificationCode_(std::move(verificationCode)),
+      onAccept_(std::move(onAccept)),
+      onReject_(std::move(onReject)) {}
+
+TransferHandle* IncomingTransfer::acceptToDirectory(const QString& targetDir) {
+    if (decided_) {
+        return nullptr;
+    }
+    decided_ = true;
+    return onAccept_ ? onAccept_(targetDir) : nullptr;
+}
+
+void IncomingTransfer::reject() {
+    if (decided_) {
+        return;
+    }
+    decided_ = true;
+    if (onReject_) {
+        onReject_();
+    }
+}
+
+} // namespace evbulut::qt

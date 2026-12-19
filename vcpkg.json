@@ -1,0 +1,18 @@
+{
+  "name": "evbulut",
+  "version-semver": "0.1.0",
+  "description": "High-performance, mathematically principled, cross-platform LAN file transfer protocol library in C++20 and Qt 6.8 LTS.",
+  "builtin-baseline": "6ade29bbd5a4c7e99439ec52adbc63c073953a57",
+  "dependencies": [
+    "openssl",
+    "blake3",
+    "zstd",
+    "gtest"
+  ],
+  "features": {
+    "benchmarks": {
+      "description": "Build EvBulut micro-benchmarks.",
+      "dependencies": []
+    }
+  }
+}

@@ -1,0 +1,71 @@
+name: EvBulut Cross-Platform CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  windows-msvc:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.*'
+          arch: 'win64_msvc2022_64'
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Configure & Build
+        run: |
+          cmake --preset windows-msvc-release -DCMAKE_PREFIX_PATH="$env:Qt6_DIR" -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
+          cmake --build --preset windows-msvc-release --parallel $env:NUMBER_OF_PROCESSORS
+      - name: Test
+        run: ctest --preset windows-msvc-release --parallel $env:NUMBER_OF_PROCESSORS
+
+  ubuntu-linux:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        preset: [ ubuntu-gcc-release, ubuntu-clang-release, ubuntu-asan ]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.*'
+          arch: 'linux_gcc_64'
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build cmake gcc g++ clang libclang-rt-18-dev pkg-config \
+            libssl-dev libzstd-dev libgtest-dev libgl1 libxkbcommon0
+          git clone --depth 1 --branch 1.8.2 https://github.com/BLAKE3-team/BLAKE3.git /tmp/blake3
+          cmake -S /tmp/blake3/c -B /tmp/blake3/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON
+          sudo cmake --build /tmp/blake3/build --target install --parallel $(nproc)
+          sudo ldconfig
+      - name: Configure & Build
+        run: |
+          cmake --preset ${{ matrix.preset }} -DCMAKE_PREFIX_PATH="$Qt6_DIR"
+          cmake --build --preset ${{ matrix.preset }} --parallel $(nproc)
+      - name: Test
+        run: ctest --preset ${{ matrix.preset }} --parallel $(nproc)
+
+  macos:
+    runs-on: macos-14
+    strategy:
+      matrix:
+        preset: [ macos-arm64-release, macos-universal-release ]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          brew update
+          brew install cmake ninja qt@6 openssl@3 blake3 zstd googletest
+      - name: Configure & Build
+        run: |
+          cmake --preset ${{ matrix.preset }} \
+            -DCMAKE_PREFIX_PATH="$(brew --prefix qt@6);$(brew --prefix openssl@3);$(brew --prefix)"
+          cmake --build --preset ${{ matrix.preset }} --parallel $(sysctl -n hw.ncpu)
+      - name: Test
+        run: ctest --preset ${{ matrix.preset }} --parallel $(sysctl -n hw.ncpu)
