@@ -2,6 +2,7 @@
 
 #include "evbulut/core/constants.hpp"
 #include "evbulut/core/interfaces.hpp"
+#include "evbulut/core/path_sanitizer.hpp"
 #include "evbulut/qt/transfer_handle.hpp"
 
 #include <QMetaType>
@@ -25,6 +26,11 @@ struct NodeConfig {
     std::uint16_t transferPort{ProtocolConstants::kDefaultTransferPort};
     std::uint16_t discoveryPort{ProtocolConstants::kDefaultDiscoveryPort};
     bool enableDiscovery{true};
+    bool enableCompression{true};
+    bool enableDeltaDedup{true};
+    CaseCollisionPolicy caseCollisionPolicy{CaseCollisionPolicy::AutoSuffix};
+    std::size_t journalFlushChunkInterval{JournalConstants::kDefaultFlushChunkInterval};
+    std::size_t streamReadBufferBytes{StreamingConstants::kDefaultReadBufferBytes};
 
     [[nodiscard]] static NodeConfig defaults() { return NodeConfig{}; }
     [[nodiscard]] NodeConfig& withDeviceName(QString name) { deviceName = std::move(name); return *this; }
@@ -32,11 +38,17 @@ struct NodeConfig {
     [[nodiscard]] NodeConfig& withTransferPort(std::uint16_t p) { transferPort = p; return *this; }
     [[nodiscard]] NodeConfig& withDiscoveryPort(std::uint16_t p) { discoveryPort = p; return *this; }
     [[nodiscard]] NodeConfig& withDiscoveryEnabled(bool enabled) { enableDiscovery = enabled; return *this; }
+    [[nodiscard]] NodeConfig& withCompressionEnabled(bool enabled) { enableCompression = enabled; return *this; }
+    [[nodiscard]] NodeConfig& withDeltaDedupEnabled(bool enabled) { enableDeltaDedup = enabled; return *this; }
+    [[nodiscard]] NodeConfig& withCaseCollisionPolicy(CaseCollisionPolicy policy) { caseCollisionPolicy = policy; return *this; }
+    [[nodiscard]] NodeConfig& withJournalFlushInterval(std::size_t chunks) { journalFlushChunkInterval = chunks; return *this; }
+    [[nodiscard]] NodeConfig& withStreamReadBufferBytes(std::size_t bytes) { streamReadBufferBytes = bytes; return *this; }
 };
 
-// High-level 5-line quickstart Qt 6.8 facade for EvBulut LAN file transfers.
-// Handles Noise_XX handshake, FastCDC chunking, BLAKE3 Merkle verification,
-// path sanitization, atomic platform-durable writes, and LAN peer discovery.
+// High-level 5-line quickstart Qt 6.8 facade for EvBulut LAN file & folder transfers.
+// Handles Noise_XX handshake, O(maxChunk) streaming FastCDC, BLAKE3 Merkle verification,
+// adaptive Shannon-gated Zstd compression, persistent CRC32C .evbjournal resume,
+// wire DeltaBitmap deduplication, path sanitization, and atomic durable commits.
 class EvBulutNode : public QObject {
     Q_OBJECT
 public:
@@ -52,15 +64,22 @@ public:
     [[nodiscard]] std::uint16_t listeningPort() const noexcept;
     [[nodiscard]] std::vector<PeerInfo> discoveredPeers() const;
 
-    // Connects directly to host:port and sends a single file over Noise_XX + Merkle verified TCP.
+    // Streams a single file to host:port using bounded O(maxChunk) RAM + DeltaBitmap + Zstd.
     TransferHandle* sendFileToEndpoint(const QString& host,
                                        std::uint16_t port,
                                        const QString& localFilePath,
                                        const QString& wireRelativePath = {});
 
-    // Convenience overload sending to an already-discovered LAN peer.
+    // Streams a single file OR entire nested folder tree (preserving empty directories).
+    TransferHandle* sendPathToEndpoint(const QString& host,
+                                       std::uint16_t port,
+                                       const QString& localPath);
+
+    // Convenience overloads targeting an already-discovered LAN peer.
     TransferHandle* sendFile(const QString& peerId,
                              const QString& localFilePath);
+    TransferHandle* sendPath(const QString& peerId,
+                             const QString& localPath);
 
 signals:
     void peerDiscovered(const evbulut::PeerInfo& peer);

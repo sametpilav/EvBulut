@@ -14,6 +14,7 @@ namespace {
         case FrameType::HandshakeFinish:
         case FrameType::OfferManifest:
         case FrameType::DeltaBitmap:
+        case FrameType::BundleOffer:
         case FrameType::ChunkData:
         case FrameType::ChunkAck:
         case FrameType::ControlPause:
@@ -21,6 +22,7 @@ namespace {
         case FrameType::ControlCancel:
         case FrameType::ControlComplete:
         case FrameType::ControlRekey:
+        case FrameType::BundleComplete:
         case FrameType::ControlError:
             return true;
         default:

@@ -64,6 +64,13 @@ public:
         std::span<const std::uint8_t> data,
         const ICryptoProvider& crypto) const override;
 
+    // Bounded-memory O(maxBytes) streaming chunker producing the exact same
+    // chunk boundaries and hashes as split() regardless of readBufferBytes.
+    [[nodiscard]] Result<std::vector<ChunkDescriptor>> splitStream(
+        IByteSource& source,
+        const ICryptoProvider& crypto,
+        std::size_t readBufferBytes = StreamingConstants::kDefaultReadBufferBytes) const;
+
     [[nodiscard]] static constexpr std::uint64_t makeHighMask(std::size_t activeBits) noexcept {
         if (activeBits == 0) {
             return 0ULL;

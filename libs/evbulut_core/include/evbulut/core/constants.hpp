@@ -171,4 +171,26 @@ struct BufferPoolConstants {
     static_assert(std::has_single_bit(kDefaultBlockCount), "Slab block count must be power of 2");
 };
 
+struct JournalConstants {
+    static constexpr std::array<std::uint8_t, 4> kMagic = {'E', 'B', 'J', '2'};
+    static constexpr std::uint16_t kVersion = 2U;
+    static constexpr std::size_t kChecksumBytes = 4U; // Castagnoli CRC32C
+    // Reversed Castagnoli CRC32C polynomial (RFC 3720 / iSCSI / RocksDB standard)
+    static constexpr std::uint32_t kCrc32cReversedPoly = 0x82F63B78U;
+    static constexpr std::size_t kDefaultFlushChunkInterval = 16U;
+    static constexpr Seconds kDefaultFlushInterval = Seconds{2};
+};
+
+struct StreamingConstants {
+    static constexpr std::size_t kDefaultReadBufferBytes = 1024U * 1024U; // 1 MiB bounded read buffer
+    static constexpr std::size_t kMaxLocalDedupEntries = 200'000U;
+    static constexpr Bytes kMaxLocalDedupScanBytes = 4_GiB;
+};
+
+struct BundleConstants {
+    static constexpr std::size_t kMaxBundleFiles = 100'000U;
+    static constexpr std::size_t kMaxBundleDirectories = 50'000U;
+    static constexpr std::size_t kMaxCaseCollisionSuffixAttempts = 10'000U;
+};
+
 } // namespace evbulut

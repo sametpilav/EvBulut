@@ -1,6 +1,7 @@
 #include "evbulut/protocol/transfer_session.hpp"
 
 #include "evbulut/core/path_sanitizer.hpp"
+#include "evbulut/math/fastcdc.hpp"
 #include "evbulut/protocol/wire_codec.hpp"
 
 #include <cstring>
@@ -62,6 +63,29 @@ TransferSession::TransferSession(std::string transferId,
       compressor_(compressor),
       observer_(observer) {
     progress_.transferId = transferId_;
+}
+
+void TransferSession::setJournalFlushCallback(JournalFlushCallback cb,
+                                              std::size_t flushChunkInterval) {
+    journalFlushCb_ = std::move(cb);
+    flushChunkInterval_ = (flushChunkInterval > 0U) ? flushChunkInterval : 1U;
+}
+
+void TransferSession::flushJournalNow() const {
+    if (journalFlushCb_ && journal_) {
+        journalFlushCb_(*journal_);
+    }
+}
+
+void TransferSession::maybeFlushJournal() {
+    if (!journalFlushCb_ || !journal_) {
+        return;
+    }
+    chunksSinceFlush_ += 1U;
+    if (chunksSinceFlush_ >= flushChunkInterval_) {
+        chunksSinceFlush_ = 0U;
+        journalFlushCb_(*journal_);
+    }
 }
 
 void TransferSession::setState(TransferState next) {
@@ -140,6 +164,55 @@ Result<TransferManifest> TransferSession::prepareSender(const std::string& rawRe
     return manifest_;
 }
 
+Result<TransferManifest> TransferSession::prepareSenderFromStream(const std::string& rawRelativePath,
+                                                                  IByteSource& source,
+                                                                  std::size_t readBufferBytes) {
+    auto safePath = sanitizeRelativePath(rawRelativePath);
+    if (!safePath) {
+        setState(TransferState::Failed);
+        return safePath.error();
+    }
+
+    const auto* fastCdc = dynamic_cast<const FastCdcChunker*>(&chunker_);
+    if (fastCdc == nullptr) {
+        setState(TransferState::Failed);
+        return Error::make(ErrorCategory::Protocol, ErrorCode::UnsupportedFeature,
+                           "Streaming sender requires FastCdcChunker strategy");
+    }
+
+    setState(TransferState::Offering);
+    startUs_ = clock_.nowMicroseconds();
+
+    auto chunksRes = fastCdc->splitStream(source, crypto_, readBufferBytes);
+    if (!chunksRes) {
+        setState(TransferState::Failed);
+        return chunksRes.error();
+    }
+    auto chunks = std::move(chunksRes.value());
+    if (chunks.size() > SecurityLimits::kMaxManifestEntries) {
+        setState(TransferState::Failed);
+        return Error::make(ErrorCategory::ResourceLimit, ErrorCode::TooManyManifestEntries,
+                           "Chunk count exceeds security limit");
+    }
+
+    std::vector<HashDigest> hashes;
+    hashes.reserve(chunks.size());
+    for (const auto& c : chunks) {
+        hashes.push_back(c.hash);
+    }
+    merkleTree_ = MerkleTree::build(hashes, crypto_);
+
+    manifest_.transferId = transferId_;
+    manifest_.relativePath = std::move(safePath.value());
+    manifest_.totalBytes = source.totalSize();
+    manifest_.merkleRoot = merkleTree_.root();
+    manifest_.chunks = std::move(chunks);
+
+    journal_.emplace(manifest_.chunks.size(), manifest_.merkleRoot);
+    setState(TransferState::Transferring);
+    return manifest_;
+}
+
 Result<std::vector<std::uint64_t>> TransferSession::prepareReceiver(
     const TransferManifest& offer,
     const TransferJournal* existingJournal) {
@@ -196,6 +269,7 @@ Result<std::vector<std::uint64_t>> TransferSession::prepareReceiver(
     progress_.transferId = transferId_;
     progress_.bytesTotal = manifest_.totalBytes;
     progress_.chunksTotal = manifest_.chunks.size();
+    chunksSinceFlush_ = 0U;
 
     if (existingJournal != nullptr &&
         existingJournal->totalChunks() == manifest_.chunks.size() &&
@@ -212,6 +286,44 @@ Result<std::vector<std::uint64_t>> TransferSession::prepareReceiver(
 
     setState(TransferState::Transferring);
     return journal_->missingChunkIndices();
+}
+
+Result<void> TransferSession::applyVerifiedLocalChunk(std::uint64_t chunkIndex,
+                                                      std::span<const std::uint8_t> chunkPlaintext) {
+    if (chunkIndex >= manifest_.chunks.size()) {
+        return Error::make(ErrorCategory::InvalidArgument, ErrorCode::InvalidArgument,
+                           "Local chunk index out of range");
+    }
+    const auto& expected = manifest_.chunks[static_cast<std::size_t>(chunkIndex)];
+    if (chunkPlaintext.size() != expected.length) {
+        return Error::make(ErrorCategory::Crypto, ErrorCode::IntegrityCheckFailed,
+                           "Local dedup chunk length mismatch");
+    }
+    const HashDigest actualHash = crypto_.hash(chunkPlaintext);
+    if (!crypto_.constantTimeEquals(actualHash, expected.hash)) {
+        return Error::make(ErrorCategory::Crypto, ErrorCode::IntegrityCheckFailed,
+                           "Local dedup chunk hash mismatch");
+    }
+
+    auto writeRes = blockStore_.writeChunk(transferId_, expected.offset, chunkPlaintext);
+    if (!writeRes) {
+        return writeRes.error();
+    }
+    if (journal_ && !journal_->isVerified(chunkIndex)) {
+        journal_->markVerified(chunkIndex);
+        updateProgress(expected.length, true);
+        maybeFlushJournal();
+    }
+    return Result<void>::ok();
+}
+
+DeltaBitmapMessage TransferSession::buildDeltaBitmap() const {
+    DeltaBitmapMessage msg{};
+    msg.transferId = transferId_;
+    msg.totalChunks = manifest_.chunks.size();
+    msg.deduplicatedBytes = progress_.bytesDeduplicated;
+    msg.missingBits = journal_ ? journal_->missingBitmap() : std::vector<std::uint8_t>{};
+    return msg;
 }
 
 Result<std::vector<std::uint8_t>> TransferSession::buildChunkPacket(
@@ -258,7 +370,7 @@ Result<std::vector<std::uint8_t>> TransferSession::buildChunkPacket(
         proofRes.value(),
         body);
 
-    // Header sequence is filled after sealing; bind header metadata (type, flags, streamId) as AAD
+    // Bind header metadata (type, flags, streamId) as AAD
     std::array<std::uint8_t, 6> aad{};
     aad[0] = static_cast<std::uint8_t>(FrameType::ChunkData);
     aad[1] = flags;
@@ -391,6 +503,7 @@ Result<void> TransferSession::receiveChunkPacket(std::span<const std::uint8_t> p
         bdp_.onSample(Bytes{chunkData.size()}, Microseconds{static_cast<std::int64_t>(rttUs)},
                       clock_.nowMicroseconds());
         updateProgress(chunkData.size(), false);
+        maybeFlushJournal();
     }
 
     return Result<void>::ok();
@@ -401,6 +514,7 @@ Result<void> TransferSession::finalizeReceiver() {
         return Error::make(ErrorCategory::Protocol, ErrorCode::ManifestMismatch,
                            "Cannot commit transfer while chunks remain missing");
     }
+    flushJournalNow();
     setState(TransferState::Committing);
     auto commitRes = blockStore_.commit(transferId_);
     if (!commitRes) {
@@ -413,6 +527,7 @@ Result<void> TransferSession::finalizeReceiver() {
 
 void TransferSession::pause() {
     if (state_ == TransferState::Transferring) {
+        flushJournalNow();
         setState(TransferState::Paused);
     }
 }

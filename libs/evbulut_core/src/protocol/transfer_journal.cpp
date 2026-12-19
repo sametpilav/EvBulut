@@ -1,6 +1,7 @@
 #include "evbulut/protocol/transfer_journal.hpp"
 
 #include "evbulut/core/constants.hpp"
+#include "evbulut/core/crc32c.hpp"
 #include "evbulut/protocol/wire_codec.hpp"
 
 #include <algorithm>
@@ -11,23 +12,24 @@
 namespace evbulut {
 namespace {
 
-constexpr std::array<std::uint8_t, 4> kJournalMagic = {'E', 'B', 'J', '1'};
-constexpr std::uint16_t kJournalVersion = 1;
 constexpr std::size_t kJournalHeaderBytes =
-    kJournalMagic.size() +
+    JournalConstants::kMagic.size() +
     ProtocolConstants::kVersionFieldBytes +
     ProtocolConstants::kBytesPerWord64 +
     CryptoConstants::kHashBytes +
     ProtocolConstants::kBytesPerWord32;
+
+constexpr std::size_t bitmapByteCount(std::uint64_t totalChunks) noexcept {
+    return static_cast<std::size_t>(
+        (totalChunks + ProtocolConstants::kBitsPerByte - 1ULL) / ProtocolConstants::kBitsPerByte);
+}
 
 } // namespace
 
 TransferJournal::TransferJournal(std::uint64_t totalChunks, HashDigest merkleRoot)
     : totalChunks_(totalChunks),
       merkleRoot_(merkleRoot),
-      bitmap_(static_cast<std::size_t>((totalChunks + ProtocolConstants::kBitsPerByte - 1ULL) /
-                                       ProtocolConstants::kBitsPerByte),
-              0U) {}
+      bitmap_(bitmapByteCount(totalChunks), 0U) {}
 
 void TransferJournal::markVerified(std::uint64_t chunkIndex) noexcept {
     if (chunkIndex >= totalChunks_) {
@@ -36,6 +38,15 @@ void TransferJournal::markVerified(std::uint64_t chunkIndex) noexcept {
     const auto byteIdx = static_cast<std::size_t>(chunkIndex / ProtocolConstants::kBitsPerByte);
     const auto bitIdx = static_cast<unsigned>(chunkIndex % ProtocolConstants::kBitsPerByte);
     bitmap_[byteIdx] |= static_cast<std::uint8_t>(1U << bitIdx);
+}
+
+void TransferJournal::clearVerified(std::uint64_t chunkIndex) noexcept {
+    if (chunkIndex >= totalChunks_) {
+        return;
+    }
+    const auto byteIdx = static_cast<std::size_t>(chunkIndex / ProtocolConstants::kBitsPerByte);
+    const auto bitIdx = static_cast<unsigned>(chunkIndex % ProtocolConstants::kBitsPerByte);
+    bitmap_[byteIdx] &= static_cast<std::uint8_t>(~(1U << bitIdx));
 }
 
 bool TransferJournal::isVerified(std::uint64_t chunkIndex) const noexcept {
@@ -70,13 +81,45 @@ std::vector<std::uint64_t> TransferJournal::missingChunkIndices() const {
     return missing;
 }
 
-std::vector<std::uint8_t> TransferJournal::serialize() const {
-    std::vector<std::uint8_t> out(kJournalHeaderBytes + bitmap_.size(), 0U);
-    std::size_t off = 0;
-    std::copy(kJournalMagic.begin(), kJournalMagic.end(), out.data());
-    off += kJournalMagic.size();
+std::vector<std::uint8_t> TransferJournal::missingBitmap() const {
+    std::vector<std::uint8_t> missing(bitmap_.size(), 0U);
+    for (std::uint64_t i = 0; i < totalChunks_; ++i) {
+        if (!isVerified(i)) {
+            const auto byteIdx = static_cast<std::size_t>(i / ProtocolConstants::kBitsPerByte);
+            const auto bitIdx = static_cast<unsigned>(i % ProtocolConstants::kBitsPerByte);
+            missing[byteIdx] |= static_cast<std::uint8_t>(1U << bitIdx);
+        }
+    }
+    return missing;
+}
 
-    wire_le::writeU16(out.data() + off, kJournalVersion);
+Result<std::vector<std::uint64_t>> TransferJournal::decodeMissingIndices(
+    std::uint64_t totalChunks,
+    std::span<const std::uint8_t> missingBits) {
+    if (missingBits.size() != bitmapByteCount(totalChunks)) {
+        return Error::make(ErrorCategory::Protocol, ErrorCode::ManifestMismatch,
+                           "Delta bitmap length does not match total chunk count");
+    }
+    std::vector<std::uint64_t> indices;
+    for (std::uint64_t i = 0; i < totalChunks; ++i) {
+        const auto byteIdx = static_cast<std::size_t>(i / ProtocolConstants::kBitsPerByte);
+        const auto bitIdx = static_cast<unsigned>(i % ProtocolConstants::kBitsPerByte);
+        if ((missingBits[byteIdx] & static_cast<std::uint8_t>(1U << bitIdx)) != 0U) {
+            indices.push_back(i);
+        }
+    }
+    return indices;
+}
+
+std::vector<std::uint8_t> TransferJournal::serialize() const {
+    const std::size_t bodySize = kJournalHeaderBytes + bitmap_.size();
+    std::vector<std::uint8_t> out(bodySize + JournalConstants::kChecksumBytes, 0U);
+
+    std::size_t off = 0;
+    std::copy(JournalConstants::kMagic.begin(), JournalConstants::kMagic.end(), out.data());
+    off += JournalConstants::kMagic.size();
+
+    wire_le::writeU16(out.data() + off, JournalConstants::kVersion);
     off += ProtocolConstants::kVersionFieldBytes;
 
     wire_le::writeU64(out.data() + off, totalChunks_);
@@ -91,29 +134,45 @@ std::vector<std::uint8_t> TransferJournal::serialize() const {
     if (!bitmap_.empty()) {
         std::memcpy(out.data() + off, bitmap_.data(), bitmap_.size());
     }
+
+    const std::uint32_t crc = Crc32c::compute(std::span<const std::uint8_t>(out.data(), bodySize));
+    wire_le::writeU32(out.data() + bodySize, crc);
     return out;
 }
 
 Result<TransferJournal> TransferJournal::deserialize(std::span<const std::uint8_t> bytes) {
-    if (bytes.size() < kJournalHeaderBytes) {
+    if (bytes.size() < kJournalHeaderBytes + JournalConstants::kChecksumBytes) {
         return Error::make(ErrorCategory::Io, ErrorCode::CorruptJournal,
-                           "Journal buffer smaller than header");
+                           "Journal buffer smaller than header and checksum");
     }
-    if (!std::equal(kJournalMagic.begin(), kJournalMagic.end(), bytes.begin())) {
+    if (!std::equal(JournalConstants::kMagic.begin(), JournalConstants::kMagic.end(), bytes.begin())) {
         return Error::make(ErrorCategory::Io, ErrorCode::CorruptJournal,
                            "Invalid journal magic");
     }
 
-    std::size_t off = kJournalMagic.size();
+    const std::size_t bodySize = bytes.size() - JournalConstants::kChecksumBytes;
+    const std::uint32_t storedCrc = wire_le::readU32(bytes.data() + bodySize);
+    const std::uint32_t actualCrc = Crc32c::compute(bytes.first(bodySize));
+    if (storedCrc != actualCrc) {
+        return Error::make(ErrorCategory::Io, ErrorCode::CorruptJournal,
+                           "Journal CRC32C checksum mismatch");
+    }
+
+    std::size_t off = JournalConstants::kMagic.size();
     const std::uint16_t version = wire_le::readU16(bytes.data() + off);
     off += ProtocolConstants::kVersionFieldBytes;
-    if (version != kJournalVersion) {
+    if (version != JournalConstants::kVersion) {
         return Error::make(ErrorCategory::Io, ErrorCode::CorruptJournal,
                            "Unsupported journal format version");
     }
 
     const std::uint64_t totalChunks = wire_le::readU64(bytes.data() + off);
     off += ProtocolConstants::kBytesPerWord64;
+
+    if (totalChunks > SecurityLimits::kMaxManifestEntries) {
+        return Error::make(ErrorCategory::ResourceLimit, ErrorCode::TooManyManifestEntries,
+                           "Journal chunk count exceeds policy cap");
+    }
 
     HashDigest root{};
     std::memcpy(root.data(), bytes.data() + off, root.size());
@@ -122,10 +181,9 @@ Result<TransferJournal> TransferJournal::deserialize(std::span<const std::uint8_
     const std::uint32_t bitmapBytes = wire_le::readU32(bytes.data() + off);
     off += ProtocolConstants::kBytesPerWord32;
 
-    const std::uint64_t expectedBitmapBytes =
-        (totalChunks + ProtocolConstants::kBitsPerByte - 1ULL) / ProtocolConstants::kBitsPerByte;
-    if (static_cast<std::uint64_t>(bitmapBytes) != expectedBitmapBytes ||
-        bytes.size() < kJournalHeaderBytes + bitmapBytes) {
+    const std::size_t expectedBitmapBytes = bitmapByteCount(totalChunks);
+    if (static_cast<std::size_t>(bitmapBytes) != expectedBitmapBytes ||
+        bodySize != kJournalHeaderBytes + expectedBitmapBytes) {
         return Error::make(ErrorCategory::Io, ErrorCode::CorruptJournal,
                            "Journal bitmap length mismatch");
     }

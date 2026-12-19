@@ -221,4 +221,13 @@ public:
     virtual void onError(const Error& error) = 0;
 };
 
+// Bounded-memory random/sequential byte source for streaming multi-GB files.
+class IByteSource {
+public:
+    virtual ~IByteSource() = default;
+    [[nodiscard]] virtual std::uint64_t totalSize() const noexcept = 0;
+    [[nodiscard]] virtual Result<std::size_t> readAt(std::uint64_t offset,
+                                                     std::span<std::uint8_t> dst) = 0;
+};
+
 } // namespace evbulut

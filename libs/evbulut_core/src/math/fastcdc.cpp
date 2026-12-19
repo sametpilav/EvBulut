@@ -95,4 +95,70 @@ std::vector<ChunkDescriptor> FastCdcChunker::split(
     return chunks;
 }
 
+Result<std::vector<ChunkDescriptor>> FastCdcChunker::splitStream(
+    IByteSource& source,
+    const ICryptoProvider& crypto,
+    std::size_t readBufferBytes) const {
+    const std::uint64_t totalSize = source.totalSize();
+    std::vector<ChunkDescriptor> chunks;
+    if (totalSize == 0ULL) {
+        return chunks;
+    }
+
+    const std::size_t effectiveReadBytes = std::max<std::size_t>(1U, readBufferBytes);
+    const std::size_t windowCapacity = maxSize_ + effectiveReadBytes;
+    std::vector<std::uint8_t> window(windowCapacity, 0U);
+
+    std::size_t buffered = 0;
+    std::uint64_t fileReadOffset = 0;
+    std::uint64_t chunkFileOffset = 0;
+    std::uint64_t chunkIndex = 0;
+    chunks.reserve(static_cast<std::size_t>((totalSize / avgSize_) + 2ULL));
+
+    while (buffered > 0U || fileReadOffset < totalSize) {
+        // Refill until we have at least maxSize_ bytes buffered or EOF is reached
+        while (buffered < maxSize_ && fileReadOffset < totalSize) {
+            const std::size_t freeSpace = window.size() - buffered;
+            const std::size_t toRequest = std::min(freeSpace, effectiveReadBytes);
+            auto readRes = source.readAt(
+                fileReadOffset, std::span<std::uint8_t>(window.data() + buffered, toRequest));
+            if (!readRes) {
+                return readRes.error();
+            }
+            const std::size_t got = readRes.value();
+            if (got == 0U) {
+                break;
+            }
+            buffered += got;
+            fileReadOffset += static_cast<std::uint64_t>(got);
+        }
+
+        if (buffered == 0U) {
+            break;
+        }
+
+        // Exact mathematical equivalence with contiguous split():
+        // Only invoke findNextCutPoint once >= maxSize_ bytes are buffered or EOF reached.
+        const std::size_t cutLen = findNextCutPoint(std::span<const std::uint8_t>(window.data(), buffered));
+        const std::span<const std::uint8_t> slice(window.data(), cutLen);
+
+        ChunkDescriptor desc{};
+        desc.index = chunkIndex++;
+        desc.offset = chunkFileOffset;
+        desc.length = static_cast<std::uint32_t>(cutLen);
+        desc.hash = crypto.hash(slice);
+        chunks.push_back(desc);
+
+        chunkFileOffset += static_cast<std::uint64_t>(cutLen);
+        buffered -= cutLen;
+        if (buffered > 0U) {
+            std::copy(window.begin() + static_cast<std::ptrdiff_t>(cutLen),
+                      window.begin() + static_cast<std::ptrdiff_t>(cutLen + buffered),
+                      window.begin());
+        }
+    }
+
+    return chunks;
+}
+
 } // namespace evbulut

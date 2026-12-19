@@ -1,7 +1,10 @@
 set(EVBULUT_CORE_SOURCES
     src/core/path_sanitizer.cpp
     src/core/platform_fs.cpp
+    src/core/case_collision_resolver.cpp
     src/protocol/wire_codec.cpp
+    src/protocol/manifest_codec.cpp
+    src/protocol/local_chunk_index.cpp
     src/protocol/transfer_journal.cpp
     src/protocol/transfer_session.cpp
     src/math/fastcdc.cpp

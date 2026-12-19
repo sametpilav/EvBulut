@@ -17,6 +17,7 @@ enum class FrameType : std::uint8_t {
     HandshakeFinish = 0x03,
     OfferManifest = 0x10,
     DeltaBitmap = 0x11,
+    BundleOffer = 0x12,
     ChunkData = 0x20,
     ChunkAck = 0x21,
     ControlPause = 0x30,
@@ -24,6 +25,7 @@ enum class FrameType : std::uint8_t {
     ControlCancel = 0x32,
     ControlComplete = 0x33,
     ControlRekey = 0x34,
+    BundleComplete = 0x35,
     ControlError = 0x3F
 };
 

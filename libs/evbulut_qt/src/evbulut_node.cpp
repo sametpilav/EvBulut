@@ -3,9 +3,12 @@
 #include "evbulut/core/path_sanitizer.hpp"
 #include "evbulut/core/platform_fs.hpp"
 #include "evbulut/math/fastcdc.hpp"
+#include "evbulut/protocol/manifest_codec.hpp"
 #include "evbulut/protocol/transfer_session.hpp"
 #include "evbulut/protocol/wire_codec.hpp"
+#include "evbulut/qt/folder_scanner.hpp"
 #include "evbulut/qt/qt_file_block_store.hpp"
+#include "evbulut/qt/qt_file_byte_source.hpp"
 #include "evbulut/qt/qt_monotonic_clock.hpp"
 #include "evbulut/qt/qt_tcp_transport.hpp"
 #include "evbulut/qt/qt_udp_discovery.hpp"
@@ -15,105 +18,20 @@
     #include "evbulut/crypto/openssl_crypto_provider.hpp"
 #endif
 
+#if defined(EVBULUT_QT_HAS_ZSTD)
+    #include "evbulut/compress/zstd_compression_codec.hpp"
+#endif
+
 #include <QFile>
 #include <QFileInfo>
 #include <QHostAddress>
 #include <QTcpSocket>
 #include <QUuid>
 
-#include <cstring>
+#include <filesystem>
 
 namespace evbulut::qt {
 namespace {
-
-std::vector<std::uint8_t> serializeManifest(const TransferManifest& m) {
-    std::vector<std::uint8_t> out;
-    const std::size_t idLen = m.transferId.size();
-    const std::size_t pathLen = m.relativePath.size();
-    const std::size_t chunkBytes = m.chunks.size() * (8 + 8 + 4 + CryptoConstants::kHashBytes);
-    out.reserve(2 + idLen + 2 + pathLen + 8 + CryptoConstants::kHashBytes + 4 + chunkBytes);
-
-    std::array<std::uint8_t, 8> tmp{};
-    wire_le::writeU16(tmp.data(), static_cast<std::uint16_t>(idLen));
-    out.insert(out.end(), tmp.begin(), tmp.begin() + 2);
-    out.insert(out.end(), m.transferId.begin(), m.transferId.end());
-
-    wire_le::writeU16(tmp.data(), static_cast<std::uint16_t>(pathLen));
-    out.insert(out.end(), tmp.begin(), tmp.begin() + 2);
-    out.insert(out.end(), m.relativePath.begin(), m.relativePath.end());
-
-    wire_le::writeU64(tmp.data(), m.totalBytes);
-    out.insert(out.end(), tmp.begin(), tmp.begin() + 8);
-    out.insert(out.end(), m.merkleRoot.begin(), m.merkleRoot.end());
-
-    wire_le::writeU32(tmp.data(), static_cast<std::uint32_t>(m.chunks.size()));
-    out.insert(out.end(), tmp.begin(), tmp.begin() + 4);
-
-    for (const auto& c : m.chunks) {
-        wire_le::writeU64(tmp.data(), c.index);
-        out.insert(out.end(), tmp.begin(), tmp.begin() + 8);
-        wire_le::writeU64(tmp.data(), c.offset);
-        out.insert(out.end(), tmp.begin(), tmp.begin() + 8);
-        wire_le::writeU32(tmp.data(), c.length);
-        out.insert(out.end(), tmp.begin(), tmp.begin() + 4);
-        out.insert(out.end(), c.hash.begin(), c.hash.end());
-    }
-    return out;
-}
-
-Result<TransferManifest> deserializeManifest(std::span<const std::uint8_t> data) {
-    TransferManifest m{};
-    std::size_t off = 0;
-    if (data.size() < 2) {
-        return Error::make(ErrorCategory::Protocol, ErrorCode::TruncatedInput, "Manifest truncated");
-    }
-    const std::uint16_t idLen = wire_le::readU16(data.data() + off);
-    off += 2;
-    if (off + idLen + 2 > data.size()) {
-        return Error::make(ErrorCategory::Protocol, ErrorCode::TruncatedInput, "Manifest id truncated");
-    }
-    m.transferId.assign(reinterpret_cast<const char*>(data.data() + off), idLen);
-    off += idLen;
-
-    const std::uint16_t pathLen = wire_le::readU16(data.data() + off);
-    off += 2;
-    if (off + pathLen + 8 + CryptoConstants::kHashBytes + 4 > data.size()) {
-        return Error::make(ErrorCategory::Protocol, ErrorCode::TruncatedInput, "Manifest path truncated");
-    }
-    m.relativePath.assign(reinterpret_cast<const char*>(data.data() + off), pathLen);
-    off += pathLen;
-
-    m.totalBytes = wire_le::readU64(data.data() + off);
-    off += 8;
-    std::memcpy(m.merkleRoot.data(), data.data() + off, m.merkleRoot.size());
-    off += m.merkleRoot.size();
-
-    const std::uint32_t count = wire_le::readU32(data.data() + off);
-    off += 4;
-    if (count > SecurityLimits::kMaxManifestEntries) {
-        return Error::make(ErrorCategory::ResourceLimit, ErrorCode::TooManyManifestEntries,
-                           "Manifest chunk count exceeds policy cap");
-    }
-
-    constexpr std::size_t kEntryBytes = 8 + 8 + 4 + CryptoConstants::kHashBytes;
-    if (data.size() < off + (static_cast<std::size_t>(count) * kEntryBytes)) {
-        return Error::make(ErrorCategory::Protocol, ErrorCode::TruncatedInput, "Manifest entries truncated");
-    }
-    m.chunks.reserve(count);
-    for (std::uint32_t i = 0; i < count; ++i) {
-        ChunkDescriptor c{};
-        c.index = wire_le::readU64(data.data() + off);
-        off += 8;
-        c.offset = wire_le::readU64(data.data() + off);
-        off += 8;
-        c.length = wire_le::readU32(data.data() + off);
-        off += 4;
-        std::memcpy(c.hash.data(), data.data() + off, c.hash.size());
-        off += c.hash.size();
-        m.chunks.push_back(c);
-    }
-    return m;
-}
 
 SignKeyPair cloneSignKeyPair(const SignKeyPair& src, SecureWipeFn wipe) {
     SignKeyPair copy{};
@@ -144,10 +62,90 @@ private:
     TransferHandle* handle_;
 };
 
+void sendOfferForFile(std::shared_ptr<QtFileByteSource> source,
+                      std::shared_ptr<TransferSession> session,
+                      const std::string& wireRelPath,
+                      const QString& localPath,
+                      std::size_t readBufBytes,
+                      QTcpTransportAdapter* transport,
+                      TransferHandle* handle,
+                      TransferManifest& outManifest) {
+    auto openRes = source->open(localPath);
+    if (!openRes) {
+        if (handle) handle->fail(openRes.error());
+        if (transport) transport->close();
+        return;
+    }
+    auto prep = session->prepareSenderFromStream(wireRelPath, *source, readBufBytes);
+    if (!prep) {
+        if (handle) handle->fail(prep.error());
+        if (transport) transport->close();
+        return;
+    }
+    outManifest = std::move(prep.value());
+
+    auto serRes = serializeTransferManifest(outManifest);
+    if (!serRes) {
+        if (handle) handle->fail(serRes.error());
+        if (transport) transport->close();
+        return;
+    }
+    FrameHeader hdr{};
+    hdr.type = FrameType::OfferManifest;
+    auto wire = encodeFrame(hdr, serRes.value());
+    if (wire && transport) {
+        (void)transport->sendFrame(StreamId{0}, wire.value());
+    }
+}
+
+void streamMissingChunks(const std::vector<std::uint64_t>& missingIndices,
+                         const TransferManifest& manifest,
+                         QtFileByteSource& source,
+                         TransferSession& session,
+                         NoiseSession& noise,
+                         QTcpTransportAdapter* transport,
+                         TransferHandle* handle) {
+    std::vector<std::uint8_t> chunkBuf;
+    for (const std::uint64_t idx : missingIndices) {
+        if (idx >= manifest.chunks.size()) {
+            if (handle) {
+                handle->fail(Error::make(ErrorCategory::Protocol, ErrorCode::ManifestMismatch,
+                                         "Peer requested out-of-range chunk index"));
+            }
+            if (transport) transport->close();
+            return;
+        }
+        const auto& chunk = manifest.chunks[static_cast<std::size_t>(idx)];
+        chunkBuf.resize(chunk.length);
+        auto readRes = source.readAt(chunk.offset, chunkBuf);
+        if (!readRes || readRes.value() != chunk.length) {
+            if (handle) {
+                handle->fail(Error::make(ErrorCategory::Io, ErrorCode::FileReadFailed,
+                                         "Failed streaming chunk from source file"));
+            }
+            if (transport) transport->close();
+            return;
+        }
+        auto pkt = session.buildChunkPacket(chunk.index, chunkBuf, noise, StreamId{1});
+        if (!pkt) {
+            if (handle) handle->fail(pkt.error());
+            if (transport) transport->close();
+            return;
+        }
+        auto sendRes = transport->sendFrame(StreamId{1}, pkt.value());
+        if (!sendRes) {
+            if (handle) handle->fail(sendRes.error());
+            if (transport) transport->close();
+            return;
+        }
+    }
+}
+
 } // namespace
 
 struct EvBulutNode::Impl {
     std::unique_ptr<ICryptoProvider> crypto;
+    std::unique_ptr<ICompressionCodec> compressor;
     SignKeyPair identity;
     QtMonotonicClock clock;
     FastCdcChunker chunker;
@@ -170,6 +168,11 @@ EvBulutNode::EvBulutNode(NodeConfig config,
         impl_->crypto = std::make_unique<evbulut::crypto::OpenSslCryptoProvider>();
 #endif
     }
+#if defined(EVBULUT_QT_HAS_ZSTD)
+    if (config_.enableCompression) {
+        impl_->compressor = std::make_unique<evbulut::compress::ZstdCompressionCodec>();
+    }
+#endif
     if (impl_->crypto) {
         auto idRes = impl_->crypto->generateEd25519KeyPair();
         if (idRes) {
@@ -260,11 +263,17 @@ void EvBulutNode::onNewConnection() {
             std::unique_ptr<QtFileBlockStore> store;
             std::unique_ptr<TransferSession> session;
             std::unique_ptr<QtTransferObserver> observer;
+            std::optional<LocalChunkIndex> dedupIndex{};
             TransferHandle* handle{nullptr};
             QTcpTransportAdapter* transport{nullptr};
+            QString acceptedTargetDir{};
+            bool isBundle{false};
             bool accepted{false};
+            BundleManifest bundle{};
+            std::size_t bundleFilesDone{0};
             TransferManifest pendingOffer{};
-            std::uint64_t receivedChunks{0};
+            std::uint64_t expectedWireChunks{0};
+            std::uint64_t receivedWireChunks{0};
         };
 
         auto ctx = std::make_shared<RxContext>();
@@ -274,14 +283,142 @@ void EvBulutNode::onNewConnection() {
             cloneSignKeyPair(impl_->identity, impl_->crypto->secureWipeFunction()),
             &impl_->clock);
 
+        auto startReceivingCurrentFile = [this, ctx](const QString& targetDir) {
+            if (!ctx->store) {
+                ctx->store = std::make_unique<QtFileBlockStore>(
+                    std::filesystem::path(targetDir.toStdString()),
+                    config_.caseCollisionPolicy);
+            }
+            if (config_.enableDeltaDedup && !ctx->dedupIndex.has_value()) {
+                ctx->dedupIndex = ctx->store->buildLocalDedupIndex(impl_->chunker, *impl_->crypto);
+            }
+            if (!ctx->handle) {
+                ctx->handle = new TransferHandle(
+                    QString::fromStdString(ctx->isBundle ? ctx->bundle.bundleId : ctx->pendingOffer.transferId),
+                    QString::fromStdString(ctx->noise->verificationCode()),
+                    this);
+                ctx->observer = std::make_unique<QtTransferObserver>(ctx->handle);
+            }
+
+            // Ensure empty directories exist for bundle transfers safely inside root
+            if (ctx->isBundle && ctx->bundleFilesDone == 0) {
+                const std::filesystem::path rootPath(targetDir.toStdString());
+                std::error_code ec;
+                std::filesystem::create_directories(rootPath, ec);
+                for (const auto& relDir : ctx->bundle.directories) {
+                    auto safeDir = resolveSafelyInsideRoot(rootPath, relDir);
+                    if (safeDir) {
+                        std::filesystem::create_directories(safeDir.value(), ec);
+                    }
+                }
+            }
+
+            ctx->session = std::make_unique<TransferSession>(
+                ctx->pendingOffer.transferId,
+                *impl_->crypto,
+                *ctx->store,
+                impl_->chunker,
+                impl_->clock,
+                impl_->compressor.get(),
+                ctx->isBundle ? nullptr : ctx->observer.get());
+
+            // Zero-trust resume check: load .evbjournal & re-verify persisted chunks on disk
+            const auto existingJournal = ctx->store->tryLoadJournalForOffer(
+                ctx->pendingOffer, *impl_->crypto);
+
+            auto missingRes = ctx->session->prepareReceiver(
+                ctx->pendingOffer,
+                existingJournal.has_value() ? &(*existingJournal) : nullptr);
+            if (!missingRes) {
+                ctx->handle->fail(missingRes.error());
+                ctx->transport->close();
+                return;
+            }
+
+            // Persist journal periodically & on pause/shutdown atomically
+            const std::string txId = ctx->pendingOffer.transferId;
+            ctx->session->setJournalFlushCallback(
+                [store = ctx->store.get(), txId](const TransferJournal& j) {
+                    (void)store->saveJournalAtomic(txId, j);
+                },
+                config_.journalFlushChunkInterval);
+
+            // Apply cross-file local delta deduplication inside target directory
+            if (ctx->dedupIndex.has_value()) {
+                std::vector<std::uint8_t> buf;
+                for (const std::uint64_t idx : missingRes.value()) {
+                    const auto& c = ctx->pendingOffer.chunks[static_cast<std::size_t>(idx)];
+                    const auto ref = ctx->dedupIndex->find(c.hash);
+                    if (!ref.has_value() || ref->length != c.length) {
+                        continue;
+                    }
+                    QtFileByteSource src;
+                    if (!src.open(QString::fromStdString(ref->filePath.string()))) {
+                        continue;
+                    }
+                    buf.resize(c.length);
+                    auto r = src.readAt(ref->offset, buf);
+                    if (r && r.value() == c.length) {
+                        (void)ctx->session->applyVerifiedLocalChunk(idx, buf);
+                    }
+                }
+            }
+
+            ctx->accepted = true;
+            ctx->receivedWireChunks = 0;
+
+            const auto deltaMsg = ctx->session->buildDeltaBitmap();
+            const auto missingAfterDedup = ctx->session->journal()->missingChunkIndices();
+            ctx->expectedWireChunks = missingAfterDedup.size();
+
+            // Persist updated journal (in case dedup populated chunks)
+            ctx->session->flushJournalNow();
+
+            // If all chunks already present/deduplicated/resumed, commit immediately!
+            if (ctx->expectedWireChunks == 0) {
+                auto deltaBytes = serializeDeltaBitmap(deltaMsg);
+                if (deltaBytes) {
+                    FrameHeader dHdr{};
+                    dHdr.type = FrameType::DeltaBitmap;
+                    auto dWire = encodeFrame(dHdr, deltaBytes.value());
+                    if (dWire) (void)ctx->transport->sendFrame(StreamId{0}, dWire.value());
+                }
+                auto finRes = ctx->session->finalizeReceiver();
+                if (!finRes) {
+                    ctx->handle->fail(finRes.error());
+                    ctx->transport->close();
+                    return;
+                }
+                FrameHeader doneHdr{};
+                doneHdr.type = FrameType::ControlComplete;
+                auto doneWire = encodeFrame(doneHdr, {});
+                if (doneWire) (void)ctx->transport->sendFrame(StreamId{0}, doneWire.value());
+                if (ctx->isBundle) {
+                    ctx->bundleFilesDone += 1U;
+                }
+                return;
+            }
+
+            auto deltaBytes = serializeDeltaBitmap(deltaMsg);
+            if (!deltaBytes) {
+                ctx->handle->fail(deltaBytes.error());
+                ctx->transport->close();
+                return;
+            }
+            FrameHeader deltaHdr{};
+            deltaHdr.type = FrameType::DeltaBitmap;
+            auto deltaWire = encodeFrame(deltaHdr, deltaBytes.value());
+            if (deltaWire) {
+                (void)ctx->transport->sendFrame(StreamId{0}, deltaWire.value());
+            }
+        };
+
         auto* transport = new QTcpTransportAdapter(
             sock,
-            [this, ctx](std::span<const std::uint8_t> rawFrame) {
+            [this, ctx, startReceivingCurrentFile](std::span<const std::uint8_t> rawFrame) {
                 auto decoded = decodeFrame(rawFrame);
                 if (!decoded) {
-                    if (ctx->transport) {
-                        ctx->transport->close();
-                    }
+                    if (ctx->transport) ctx->transport->close();
                     return;
                 }
                 const auto& hdr = decoded.value().header;
@@ -296,76 +433,101 @@ void EvBulutNode::onNewConnection() {
                     FrameHeader replyHdr{};
                     replyHdr.type = FrameType::HandshakeResp;
                     auto wire = encodeFrame(replyHdr, msg2.value());
-                    if (wire) {
-                        (void)ctx->transport->sendFrame(StreamId{0}, wire.value());
-                    }
+                    if (wire) (void)ctx->transport->sendFrame(StreamId{0}, wire.value());
                     return;
                 }
 
                 if (hdr.type == FrameType::HandshakeFinish) {
-                    auto fin = ctx->noise->handleInitiatorFinish(payload);
-                    if (!fin) {
+                    if (!ctx->noise->handleInitiatorFinish(payload)) {
                         ctx->transport->close();
                     }
                     return;
                 }
 
-                if (hdr.type == FrameType::OfferManifest && ctx->noise->isEstablished()) {
-                    auto offerRes = deserializeManifest(payload);
-                    if (!offerRes) {
+                if (hdr.type == FrameType::BundleOffer && ctx->noise->isEstablished()) {
+                    auto bundleRes = deserializeBundleManifest(payload);
+                    if (!bundleRes) {
                         ctx->transport->close();
                         return;
                     }
-                    ctx->pendingOffer = std::move(offerRes.value());
-
-                    const QString txId = QString::fromStdString(ctx->pendingOffer.transferId);
-                    const QString relPath = QString::fromStdString(ctx->pendingOffer.relativePath);
-                    const QString sas = QString::fromStdString(ctx->noise->verificationCode());
+                    ctx->isBundle = true;
+                    ctx->bundle = std::move(bundleRes.value());
+                    ctx->bundleFilesDone = 0;
 
                     auto* offer = new IncomingTransfer(
-                        txId, relPath, ctx->pendingOffer.totalBytes, sas,
+                        QString::fromStdString(ctx->bundle.bundleId),
+                        QString::fromStdString(ctx->bundle.rootName),
+                        ctx->bundle.totalBytes,
+                        QString::fromStdString(ctx->noise->verificationCode()),
                         [this, ctx](const QString& targetDir) -> TransferHandle* {
+                            ctx->acceptedTargetDir = targetDir;
+                            ctx->store = std::make_unique<QtFileBlockStore>(
+                                std::filesystem::path(targetDir.toStdString()),
+                                config_.caseCollisionPolicy);
+                            // Create all bundle directories (including empty ones) immediately
+                            const std::filesystem::path rootPath(targetDir.toStdString());
+                            std::error_code ec;
+                            std::filesystem::create_directories(rootPath, ec);
+                            for (const auto& relDir : ctx->bundle.directories) {
+                                auto safeDir = resolveSafelyInsideRoot(rootPath, relDir);
+                                if (safeDir) {
+                                    std::filesystem::create_directories(safeDir.value(), ec);
+                                }
+                            }
                             ctx->handle = new TransferHandle(
-                                QString::fromStdString(ctx->pendingOffer.transferId),
+                                QString::fromStdString(ctx->bundle.bundleId),
                                 QString::fromStdString(ctx->noise->verificationCode()),
                                 this);
                             ctx->observer = std::make_unique<QtTransferObserver>(ctx->handle);
-                            ctx->store = std::make_unique<QtFileBlockStore>(
-                                std::filesystem::path(targetDir.toStdString()));
-                            ctx->session = std::make_unique<TransferSession>(
-                                ctx->pendingOffer.transferId,
-                                *impl_->crypto,
-                                *ctx->store,
-                                impl_->chunker,
-                                impl_->clock,
-                                nullptr,
-                                ctx->observer.get());
-                            auto prep = ctx->session->prepareReceiver(ctx->pendingOffer);
-                            if (!prep) {
-                                ctx->handle->fail(prep.error());
-                                ctx->transport->close();
-                                return ctx->handle;
-                            }
                             ctx->accepted = true;
-                            // Notify sender to begin streaming chunks
+
                             FrameHeader ackHdr{};
                             ackHdr.type = FrameType::ChunkAck;
-                            auto ackFrame = encodeFrame(ackHdr, {});
-                            if (ackFrame) {
-                                (void)ctx->transport->sendFrame(StreamId{0}, ackFrame.value());
-                            }
+                            auto ackWire = encodeFrame(ackHdr, {});
+                            if (ackWire) (void)ctx->transport->sendFrame(StreamId{0}, ackWire.value());
                             return ctx->handle;
                         },
                         [ctx]() {
                             FrameHeader cancelHdr{};
                             cancelHdr.type = FrameType::ControlCancel;
                             auto wire = encodeFrame(cancelHdr, {});
-                            if (wire && ctx->transport) {
-                                (void)ctx->transport->sendFrame(StreamId{0}, wire.value());
-                            }
-                            if (ctx->transport) {
-                                ctx->transport->close();
-                            }
+                            if (wire && ctx->transport) (void)ctx->transport->sendFrame(StreamId{0}, wire.value());
+                            if (ctx->transport) ctx->transport->close();
+                        },
+                        this);
+                    emit incomingOffer(offer);
+                    return;
+                }
+
+                if (hdr.type == FrameType::OfferManifest && ctx->noise->isEstablished()) {
+                    auto offerRes = deserializeTransferManifest(payload);
+                    if (!offerRes) {
+                        ctx->transport->close();
+                        return;
+                    }
+                    ctx->pendingOffer = std::move(offerRes.value());
+
+                    if (ctx->isBundle && ctx->accepted && !ctx->acceptedTargetDir.isEmpty()) {
+                        startReceivingCurrentFile(ctx->acceptedTargetDir);
+                        return;
+                    }
+
+                    auto* offer = new IncomingTransfer(
+                        QString::fromStdString(ctx->pendingOffer.transferId),
+                        QString::fromStdString(ctx->pendingOffer.relativePath),
+                        ctx->pendingOffer.totalBytes,
+                        QString::fromStdString(ctx->noise->verificationCode()),
+                        [ctx, startReceivingCurrentFile](const QString& targetDir) -> TransferHandle* {
+                            ctx->acceptedTargetDir = targetDir;
+                            startReceivingCurrentFile(targetDir);
+                            return ctx->handle;
+                        },
+                        [ctx]() {
+                            FrameHeader cancelHdr{};
+                            cancelHdr.type = FrameType::ControlCancel;
+                            auto wire = encodeFrame(cancelHdr, {});
+                            if (wire && ctx->transport) (void)ctx->transport->sendFrame(StreamId{0}, wire.value());
+                            if (ctx->transport) ctx->transport->close();
                         },
                         this);
                     emit incomingOffer(offer);
@@ -375,25 +537,32 @@ void EvBulutNode::onNewConnection() {
                 if (hdr.type == FrameType::ChunkData && ctx->accepted && ctx->session) {
                     auto rxRes = ctx->session->receiveChunkPacket(rawFrame, *ctx->noise);
                     if (!rxRes) {
-                        if (ctx->handle) {
-                            ctx->handle->fail(rxRes.error());
-                        }
+                        if (ctx->handle) ctx->handle->fail(rxRes.error());
                         ctx->transport->close();
                         return;
                     }
-                    ctx->receivedChunks += 1ULL;
-                    if (ctx->receivedChunks >= ctx->pendingOffer.chunks.size()) {
+                    ctx->receivedWireChunks += 1ULL;
+                    if (ctx->receivedWireChunks >= ctx->expectedWireChunks) {
                         auto finRes = ctx->session->finalizeReceiver();
-                        if (!finRes && ctx->handle) {
-                            ctx->handle->fail(finRes.error());
+                        if (!finRes) {
+                            if (ctx->handle) ctx->handle->fail(finRes.error());
+                            ctx->transport->close();
+                            return;
                         }
                         FrameHeader doneHdr{};
                         doneHdr.type = FrameType::ControlComplete;
                         auto doneWire = encodeFrame(doneHdr, {});
-                        if (doneWire) {
-                            (void)ctx->transport->sendFrame(StreamId{0}, doneWire.value());
+                        if (doneWire) (void)ctx->transport->sendFrame(StreamId{0}, doneWire.value());
+
+                        if (ctx->isBundle) {
+                            ctx->bundleFilesDone += 1U;
                         }
                     }
+                    return;
+                }
+
+                if (hdr.type == FrameType::BundleComplete && ctx->isBundle && ctx->handle) {
+                    ctx->handle->setState(TransferState::Completed);
                 }
             },
             nullptr,
@@ -415,6 +584,19 @@ TransferHandle* EvBulutNode::sendFile(const QString& peerId, const QString& loca
                               localFilePath);
 }
 
+TransferHandle* EvBulutNode::sendPath(const QString& peerId, const QString& localPath) {
+    const auto it = peers_.find(peerId.toStdString());
+    if (it == peers_.end()) {
+        auto* failedHandle = new TransferHandle({}, {}, this);
+        failedHandle->fail(Error::make(ErrorCategory::NotFound, ErrorCode::NotFound,
+                                       "Peer not found in discovery cache"));
+        return failedHandle;
+    }
+    return sendPathToEndpoint(QString::fromStdString(it->second.address),
+                              it->second.transferPort,
+                              localPath);
+}
+
 TransferHandle* EvBulutNode::sendFileToEndpoint(const QString& host,
                                                 std::uint16_t port,
                                                 const QString& localFilePath,
@@ -422,24 +604,22 @@ TransferHandle* EvBulutNode::sendFileToEndpoint(const QString& host,
     const QString txId = QUuid::createUuid().toString(QUuid::WithoutBraces);
     auto* handle = new TransferHandle(txId, {}, this);
 
-    QFile file(localFilePath);
-    if (!file.open(QIODevice::ReadOnly)) {
+    QFileInfo info(localFilePath);
+    if (!info.exists() || !info.isFile()) {
         handle->fail(Error::make(ErrorCategory::Io, ErrorCode::FileOpenFailed,
-                                 file.errorString().toStdString()));
+                                 "Source file does not exist"));
         return handle;
     }
-    const QByteArray fileBytes = file.readAll();
-    file.close();
 
-    const QString relPath = wireRelativePath.isEmpty()
-                                ? QFileInfo(localFilePath).fileName()
-                                : wireRelativePath;
+    const std::string relPath = (wireRelativePath.isEmpty() ? info.fileName() : wireRelativePath).toStdString();
 
     struct TxContext {
-        std::vector<std::uint8_t> data;
+        QString localPath{};
+        std::string wirePath{};
+        std::shared_ptr<QtFileByteSource> source;
         std::unique_ptr<NoiseSession> noise;
         std::unique_ptr<QtFileBlockStore> dummyStore;
-        std::unique_ptr<TransferSession> session;
+        std::shared_ptr<TransferSession> session;
         std::unique_ptr<QtTransferObserver> observer;
         TransferManifest manifest{};
         QTcpTransportAdapter* transport{nullptr};
@@ -447,9 +627,10 @@ TransferHandle* EvBulutNode::sendFileToEndpoint(const QString& host,
     };
 
     auto ctx = std::make_shared<TxContext>();
+    ctx->localPath = localFilePath;
+    ctx->wirePath = relPath;
     ctx->handle = handle;
-    ctx->data.assign(reinterpret_cast<const std::uint8_t*>(fileBytes.constData()),
-                     reinterpret_cast<const std::uint8_t*>(fileBytes.constData()) + fileBytes.size());
+    ctx->source = std::make_shared<QtFileByteSource>();
     ctx->noise = std::make_unique<NoiseSession>(
         HandshakeRole::Initiator,
         *impl_->crypto,
@@ -457,21 +638,14 @@ TransferHandle* EvBulutNode::sendFileToEndpoint(const QString& host,
         &impl_->clock);
     ctx->dummyStore = std::make_unique<QtFileBlockStore>(std::filesystem::path("."));
     ctx->observer = std::make_unique<QtTransferObserver>(handle);
-    ctx->session = std::make_unique<TransferSession>(
+    ctx->session = std::make_shared<TransferSession>(
         txId.toStdString(),
         *impl_->crypto,
         *ctx->dummyStore,
         impl_->chunker,
         impl_->clock,
-        nullptr,
+        impl_->compressor.get(),
         ctx->observer.get());
-
-    auto prep = ctx->session->prepareSender(relPath.toStdString(), ctx->data);
-    if (!prep) {
-        handle->fail(prep.error());
-        return handle;
-    }
-    ctx->manifest = std::move(prep.value());
 
     handle->setControlCallbacks(
         [ctx]() { if (ctx->session) ctx->session->pause(); },
@@ -484,11 +658,9 @@ TransferHandle* EvBulutNode::sendFileToEndpoint(const QString& host,
     auto* sock = new QTcpSocket(this);
     auto* transport = new QTcpTransportAdapter(
         sock,
-        [ctx](std::span<const std::uint8_t> rawFrame) {
+        [this, ctx](std::span<const std::uint8_t> rawFrame) {
             auto decoded = decodeFrame(rawFrame);
-            if (!decoded) {
-                return;
-            }
+            if (!decoded) return;
             const auto& hdr = decoded.value().header;
             const auto payload = decoded.value().payload;
 
@@ -505,50 +677,50 @@ TransferHandle* EvBulutNode::sendFileToEndpoint(const QString& host,
                 FrameHeader finHdr{};
                 finHdr.type = FrameType::HandshakeFinish;
                 auto finWire = encodeFrame(finHdr, msg3.value());
-                if (finWire) {
-                    (void)ctx->transport->sendFrame(StreamId{0}, finWire.value());
-                }
+                if (finWire) (void)ctx->transport->sendFrame(StreamId{0}, finWire.value());
 
-                // Send manifest offer immediately after Noise_XX finishes
-                FrameHeader offerHdr{};
-                offerHdr.type = FrameType::OfferManifest;
-                const auto manifestBytes = serializeManifest(ctx->manifest);
-                auto offerWire = encodeFrame(offerHdr, manifestBytes);
-                if (offerWire) {
-                    (void)ctx->transport->sendFrame(StreamId{0}, offerWire.value());
+                sendOfferForFile(ctx->source, ctx->session, ctx->wirePath, ctx->localPath,
+                                 config_.streamReadBufferBytes, ctx->transport, ctx->handle, ctx->manifest);
+                return;
+            }
+
+            if (hdr.type == FrameType::DeltaBitmap) {
+                auto deltaRes = deserializeDeltaBitmap(payload);
+                if (!deltaRes) {
+                    ctx->handle->fail(deltaRes.error());
+                    ctx->transport->close();
+                    return;
                 }
+                auto missingRes = TransferJournal::decodeMissingIndices(
+                    deltaRes.value().totalChunks, deltaRes.value().missingBits);
+                if (!missingRes) {
+                    ctx->handle->fail(missingRes.error());
+                    ctx->transport->close();
+                    return;
+                }
+                streamMissingChunks(missingRes.value(), ctx->manifest, *ctx->source,
+                                    *ctx->session, *ctx->noise, ctx->transport, ctx->handle);
                 return;
             }
 
             if (hdr.type == FrameType::ChunkAck) {
-                // Receiver accepted offer: stream encrypted, Merkle-proven chunks
-                for (const auto& chunk : ctx->manifest.chunks) {
-                    const std::span<const std::uint8_t> slice(
-                        ctx->data.data() + chunk.offset, chunk.length);
-                    auto pkt = ctx->session->buildChunkPacket(
-                        chunk.index, slice, *ctx->noise, StreamId{1});
-                    if (!pkt) {
-                        ctx->handle->fail(pkt.error());
-                        ctx->transport->close();
-                        return;
-                    }
-                    auto sendRes = ctx->transport->sendFrame(StreamId{1}, pkt.value());
-                    if (!sendRes) {
-                        ctx->handle->fail(sendRes.error());
-                        ctx->transport->close();
-                        return;
-                    }
-                }
+                // Backward-compatibility: send all chunks
+                std::vector<std::uint64_t> all(ctx->manifest.chunks.size());
+                for (std::uint64_t i = 0; i < ctx->manifest.chunks.size(); ++i) all[static_cast<std::size_t>(i)] = i;
+                streamMissingChunks(all, ctx->manifest, *ctx->source,
+                                    *ctx->session, *ctx->noise, ctx->transport, ctx->handle);
                 return;
             }
 
             if (hdr.type == FrameType::ControlComplete) {
+                ctx->source->close();
                 ctx->handle->setState(TransferState::Completed);
                 ctx->transport->close();
                 return;
             }
 
             if (hdr.type == FrameType::ControlCancel) {
+                ctx->source->close();
                 ctx->handle->setState(TransferState::Cancelled);
                 ctx->transport->close();
             }
@@ -567,9 +739,170 @@ TransferHandle* EvBulutNode::sendFileToEndpoint(const QString& host,
         FrameHeader hdr{};
         hdr.type = FrameType::HandshakeInit;
         auto wire = encodeFrame(hdr, msg1.value());
-        if (wire) {
-            (void)ctx->transport->sendFrame(StreamId{0}, wire.value());
+        if (wire) (void)ctx->transport->sendFrame(StreamId{0}, wire.value());
+    });
+
+    sock->connectToHost(host, port);
+    return handle;
+}
+
+TransferHandle* EvBulutNode::sendPathToEndpoint(const QString& host,
+                                                std::uint16_t port,
+                                                const QString& localPath) {
+    QFileInfo info(localPath);
+    if (info.isFile()) {
+        return sendFileToEndpoint(host, port, localPath);
+    }
+
+    const QString bundleId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    auto* handle = new TransferHandle(bundleId, {}, this);
+
+    auto scanRes = FolderScanner::scan(localPath, bundleId.toStdString(), config_.caseCollisionPolicy);
+    if (!scanRes) {
+        handle->fail(scanRes.error());
+        return handle;
+    }
+
+    struct BundleTxContext {
+        BundleScanResult scan{};
+        std::size_t currentIndex{0};
+        std::shared_ptr<QtFileByteSource> source;
+        std::unique_ptr<NoiseSession> noise;
+        std::unique_ptr<QtFileBlockStore> dummyStore;
+        std::shared_ptr<TransferSession> session;
+        std::unique_ptr<QtTransferObserver> observer;
+        TransferManifest manifest{};
+        QTcpTransportAdapter* transport{nullptr};
+        TransferHandle* handle{nullptr};
+    };
+
+    auto ctx = std::make_shared<BundleTxContext>();
+    ctx->scan = std::move(scanRes.value());
+    ctx->handle = handle;
+    ctx->source = std::make_shared<QtFileByteSource>();
+    ctx->noise = std::make_unique<NoiseSession>(
+        HandshakeRole::Initiator,
+        *impl_->crypto,
+        cloneSignKeyPair(impl_->identity, impl_->crypto->secureWipeFunction()),
+        &impl_->clock);
+    ctx->dummyStore = std::make_unique<QtFileBlockStore>(std::filesystem::path("."));
+    ctx->observer = std::make_unique<QtTransferObserver>(handle);
+
+    auto sendNextFile = [this, ctx]() {
+        if (ctx->currentIndex >= ctx->scan.files.size()) {
+            FrameHeader doneHdr{};
+            doneHdr.type = FrameType::BundleComplete;
+            auto doneWire = encodeFrame(doneHdr, {});
+            if (doneWire) (void)ctx->transport->sendFrame(StreamId{0}, doneWire.value());
+            ctx->source->close();
+            ctx->handle->setState(TransferState::Completed);
+            ctx->transport->close();
+            return;
         }
+        const auto& file = ctx->scan.files[ctx->currentIndex];
+        const std::string fileTxId =
+            ctx->scan.manifest.bundleId + "-" + std::to_string(ctx->currentIndex);
+        ctx->session = std::make_shared<TransferSession>(
+            fileTxId,
+            *impl_->crypto,
+            *ctx->dummyStore,
+            impl_->chunker,
+            impl_->clock,
+            impl_->compressor.get(),
+            nullptr);
+        sendOfferForFile(ctx->source, ctx->session, file.wireRelativePath, file.absolutePath,
+                         config_.streamReadBufferBytes, ctx->transport, ctx->handle, ctx->manifest);
+    };
+
+    auto* sock = new QTcpSocket(this);
+    auto* transport = new QTcpTransportAdapter(
+        sock,
+        [ctx, sendNextFile](std::span<const std::uint8_t> rawFrame) {
+            auto decoded = decodeFrame(rawFrame);
+            if (!decoded) return;
+            const auto& hdr = decoded.value().header;
+            const auto payload = decoded.value().payload;
+
+            if (hdr.type == FrameType::HandshakeResp) {
+                auto msg3 = ctx->noise->handleResponderReplyAndFinish(payload);
+                if (!msg3) {
+                    ctx->handle->fail(msg3.error());
+                    ctx->transport->close();
+                    return;
+                }
+                ctx->handle->setVerificationCode(
+                    QString::fromStdString(ctx->noise->verificationCode()));
+
+                FrameHeader finHdr{};
+                finHdr.type = FrameType::HandshakeFinish;
+                auto finWire = encodeFrame(finHdr, msg3.value());
+                if (finWire) (void)ctx->transport->sendFrame(StreamId{0}, finWire.value());
+
+                auto bBytes = serializeBundleManifest(ctx->scan.manifest);
+                if (!bBytes) {
+                    ctx->handle->fail(bBytes.error());
+                    ctx->transport->close();
+                    return;
+                }
+                FrameHeader bHdr{};
+                bHdr.type = FrameType::BundleOffer;
+                auto bWire = encodeFrame(bHdr, bBytes.value());
+                if (bWire) (void)ctx->transport->sendFrame(StreamId{0}, bWire.value());
+                return;
+            }
+
+            if (hdr.type == FrameType::ChunkAck) {
+                sendNextFile();
+                return;
+            }
+
+            if (hdr.type == FrameType::DeltaBitmap) {
+                auto deltaRes = deserializeDeltaBitmap(payload);
+                if (!deltaRes) {
+                    ctx->handle->fail(deltaRes.error());
+                    ctx->transport->close();
+                    return;
+                }
+                auto missingRes = TransferJournal::decodeMissingIndices(
+                    deltaRes.value().totalChunks, deltaRes.value().missingBits);
+                if (!missingRes) {
+                    ctx->handle->fail(missingRes.error());
+                    ctx->transport->close();
+                    return;
+                }
+                streamMissingChunks(missingRes.value(), ctx->manifest, *ctx->source,
+                                    *ctx->session, *ctx->noise, ctx->transport, ctx->handle);
+                return;
+            }
+
+            if (hdr.type == FrameType::ControlComplete) {
+                ctx->source->close();
+                ctx->currentIndex += 1U;
+                sendNextFile();
+                return;
+            }
+
+            if (hdr.type == FrameType::ControlCancel) {
+                ctx->source->close();
+                ctx->handle->setState(TransferState::Cancelled);
+                ctx->transport->close();
+            }
+        },
+        nullptr,
+        this);
+    ctx->transport = transport;
+
+    connect(sock, &QTcpSocket::connected, this, [ctx]() {
+        auto msg1 = ctx->noise->createInitiatorHello();
+        if (!msg1) {
+            ctx->handle->fail(msg1.error());
+            ctx->transport->close();
+            return;
+        }
+        FrameHeader hdr{};
+        hdr.type = FrameType::HandshakeInit;
+        auto wire = encodeFrame(hdr, msg1.value());
+        if (wire) (void)ctx->transport->sendFrame(StreamId{0}, wire.value());
     });
 
     sock->connectToHost(host, port);

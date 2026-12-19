@@ -2,6 +2,8 @@ set(CMAKE_AUTOMOC ON)
 
 set(EVBULUT_QT_HEADERS
     include/evbulut/qt/qt_monotonic_clock.hpp
+    include/evbulut/qt/qt_file_byte_source.hpp
+    include/evbulut/qt/folder_scanner.hpp
     include/evbulut/qt/qt_file_block_store.hpp
     include/evbulut/qt/qt_udp_discovery.hpp
     include/evbulut/qt/qt_tcp_transport.hpp
@@ -10,6 +12,8 @@ set(EVBULUT_QT_HEADERS
 )
 
 set(EVBULUT_QT_SOURCES
+    src/qt_file_byte_source.cpp
+    src/folder_scanner.cpp
     src/qt_file_block_store.cpp
     src/qt_udp_discovery.cpp
     src/qt_tcp_transport.cpp
@@ -47,6 +51,11 @@ target_link_libraries(evbulut_qt
 if(TARGET evbulut::crypto_openssl)
     target_link_libraries(evbulut_qt PRIVATE evbulut::crypto_openssl)
     target_compile_definitions(evbulut_qt PRIVATE EVBULUT_QT_HAS_OPENSSL=1)
+endif()
+
+if(TARGET evbulut::compress_zstd)
+    target_link_libraries(evbulut_qt PRIVATE evbulut::compress_zstd)
+    target_compile_definitions(evbulut_qt PRIVATE EVBULUT_QT_HAS_ZSTD=1)
 endif()
 
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
