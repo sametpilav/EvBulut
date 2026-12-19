@@ -1,0 +1,88 @@
+# syntax=docker/dockerfile:1.7
+FROM ubuntu:24.04 AS builder
+
+ARG DEBIAN_FRONTEND=noninteractive
+ARG QT_VERSION=6.8.3
+
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        ca-certificates \
+        cmake \
+        git \
+        libglib2.0-0 \
+        libssl-dev \
+        libzstd-dev \
+        ninja-build \
+        pkg-config \
+        python3 \
+        python3-pip
+
+# Build official BLAKE3 (SIMD accelerated on amd64 and arm64)
+RUN git clone --depth 1 --branch 1.8.2 https://github.com/BLAKE3-team/BLAKE3.git /tmp/blake3 && \
+    cmake -S /tmp/blake3/c -B /tmp/blake3/build -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DBUILD_SHARED_LIBS=ON && \
+    cmake --build /tmp/blake3/build --parallel "$(nproc)" && \
+    cmake --install /tmp/blake3/build && \
+    ldconfig && \
+    rm -rf /tmp/blake3
+
+# Minimal Qt 6.8 Core+Network (no GUI/QML/X11/OpenGL!)
+RUN python3 -m pip install --break-system-packages --no-cache-dir aqtinstall && \
+    python3 -m aqt install-qt linux desktop "${QT_VERSION}" linux_gcc_64 \
+        -O /opt/qt --archives qtbase icu -b https://ftp.fau.de/qtproject/
+
+WORKDIR /src
+COPY . .
+
+RUN cmake -S . -B /src/build-hub -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_PREFIX_PATH="/opt/qt/${QT_VERSION}/gcc_64" \
+        -DEVBULUT_BUILD_TESTS=OFF \
+        -DEVBULUT_BUILD_BENCHMARKS=OFF \
+        -DEVBULUT_BUILD_CLI=OFF \
+        -DEVBULUT_BUILD_APP=OFF \
+        -DEVBULUT_BUILD_HUB=ON && \
+    cmake --build /src/build-hub --target evbulut_hub --parallel "$(nproc)" && \
+    mkdir -p /out/bin /out/lib && \
+    cp /src/build-hub/apps/evbulut_hub/evbulut_hub /out/bin/ && \
+    cp -a /opt/qt/${QT_VERSION}/gcc_64/lib/libQt6Core.so* \
+          /opt/qt/${QT_VERSION}/gcc_64/lib/libQt6Network.so* \
+          /opt/qt/${QT_VERSION}/gcc_64/lib/libicui18n.so* \
+          /opt/qt/${QT_VERSION}/gcc_64/lib/libicuuc.so* \
+          /opt/qt/${QT_VERSION}/gcc_64/lib/libicudata.so* \
+          /out/lib/ && \
+    cp -a /usr/local/lib/libblake3.so* /out/lib/
+
+FROM ubuntu:24.04 AS runtime
+
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        libglib2.0-0 \
+        libgssapi-krb5-2 \
+        libssl3 \
+        libstdc++6 \
+        libzstd1 && \
+    groupadd -g 10001 evbulut && \
+    useradd -u 10001 -g 10001 -M -s /usr/sbin/nologin evbulut && \
+    mkdir -p /data && chown -R 10001:10001 /data
+
+COPY --from=builder /out/bin/evbulut_hub /usr/local/bin/evbulut_hub
+COPY --from=builder /out/lib/ /usr/local/lib/
+RUN ldconfig
+
+ENV LD_LIBRARY_PATH="/usr/local/lib"
+USER 10001:10001
+VOLUME ["/data"]
+EXPOSE 47810/tcp
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["/usr/local/bin/evbulut_hub", "status", "--data", "/data", "--json"]
+
+ENTRYPOINT ["/usr/local/bin/evbulut_hub"]
+CMD ["serve", "--data", "/data", "--port", "47810"]

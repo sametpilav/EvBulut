@@ -15,6 +15,7 @@ option(EVBULUT_ENABLE_ZSTD "Build adaptive Zstd compression backend" ON)
 option(EVBULUT_BUILD_TESTS "Build unit and integration test suites" ON)
 option(EVBULUT_BUILD_BENCHMARKS "Build micro-benchmarks" ON)
 option(EVBULUT_BUILD_CLI "Build evbulut_cli diagnostic and transfer tool" ON)
+option(EVBULUT_BUILD_HUB "Build evbulut_hub headless home sync server" ON)
 option(EVBULUT_BUILD_APP "Build evbulut_app Qt 6.8 QML desktop application" ON)
 option(EVBULUT_BUILD_SHARED "Build libraries as shared libraries" OFF)
 option(EVBULUT_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
@@ -98,6 +99,8 @@ find_package(Threads REQUIRED)
 set(EVBULUT_EXPORTED_TARGETS evbulut_core evbulut_compile_options)
 
 add_subdirectory(libs/evbulut_core)
+add_subdirectory(libs/evbulut_sync)
+list(APPEND EVBULUT_EXPORTED_TARGETS evbulut_sync)
 
 if(EVBULUT_BUILD_OPENSSL)
     find_package(OpenSSL REQUIRED)
@@ -144,6 +147,10 @@ endif()
 # ---------------------------------------------------------------------------
 if(EVBULUT_BUILD_CLI AND EVBULUT_BUILD_QT AND TARGET evbulut::crypto_openssl)
     add_subdirectory(apps/evbulut_cli)
+endif()
+
+if(EVBULUT_BUILD_HUB AND EVBULUT_BUILD_QT AND TARGET evbulut::sync AND TARGET evbulut::crypto_openssl)
+    add_subdirectory(apps/evbulut_hub)
 endif()
 
 if(EVBULUT_BUILD_APP AND EVBULUT_BUILD_QT AND TARGET evbulut::crypto_openssl)

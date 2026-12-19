@@ -25,6 +25,15 @@ namespace {
         case FrameType::ControlRekey:
         case FrameType::BundleComplete:
         case FrameType::ControlError:
+        case FrameType::SyncHello:
+        case FrameType::SyncDeltaRequest:
+        case FrameType::SyncDeltaResponse:
+        case FrameType::SyncHasChunks:
+        case FrameType::SyncMissingChunks:
+        case FrameType::SyncPutChunk:
+        case FrameType::SyncGetChunk:
+        case FrameType::SyncCommitEntry:
+        case FrameType::SyncTombstone:
             return true;
         default:
             return false;

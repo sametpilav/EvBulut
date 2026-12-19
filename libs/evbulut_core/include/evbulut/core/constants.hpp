@@ -218,4 +218,23 @@ struct ReconnectConstants {
     static constexpr std::uint32_t kMaxExponentShift = 16U;
 };
 
+struct SyncConstants {
+    static constexpr std::size_t kMaxClockEntries = 64U;
+    static constexpr std::uint32_t kDefaultTrashRetentionDays = 30U;
+    static constexpr bool kDefaultAutoPurgeTrash = false; // Safe default: never auto-delete
+    static constexpr std::uint32_t kMaxVersionsPerFile = 5U;
+    static constexpr std::uint32_t kGcGracePeriodHours = 24U;
+    static constexpr std::size_t kMaxDeltaPage = 512U;
+    static constexpr std::size_t kMaxBatchHashes = 1024U;
+    static constexpr std::uint32_t kPairingWindowSec = 120U;
+    static constexpr std::size_t kCasShardHexChars = 2U;
+    static constexpr std::uint8_t kCasBlobVersion = 1U;
+    static constexpr std::array<std::uint8_t, 4> kCasBlobMagic = {'E', 'B', 'C', 'S'};
+    static constexpr std::uint16_t kCatalogFormatVersion = 1U;
+    static constexpr std::array<std::uint8_t, 4> kCatalogSnapshotMagic = {'E', 'B', 'S', 'N'};
+    static constexpr std::array<std::uint8_t, 4> kCatalogWalMagic = {'E', 'B', 'W', 'L'};
+    static constexpr std::uint64_t kMsPerHour = 3'600'000ULL;
+    static constexpr std::uint64_t kMsPerDay = kMsPerHour * 24ULL;
+};
+
 } // namespace evbulut

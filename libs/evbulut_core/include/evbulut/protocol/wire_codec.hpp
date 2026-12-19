@@ -27,7 +27,17 @@ enum class FrameType : std::uint8_t {
     ControlComplete = 0x33,
     ControlRekey = 0x34,
     BundleComplete = 0x35,
-    ControlError = 0x3F
+    ControlError = 0x3F,
+    // EvBulut Hub / Sync extension frames (0x40..0x48, backwards compatible with EBP/1)
+    SyncHello = 0x40,
+    SyncDeltaRequest = 0x41,
+    SyncDeltaResponse = 0x42,
+    SyncHasChunks = 0x43,
+    SyncMissingChunks = 0x44,
+    SyncPutChunk = 0x45,
+    SyncGetChunk = 0x46,
+    SyncCommitEntry = 0x47,
+    SyncTombstone = 0x48
 };
 
 struct FrameFlags {
