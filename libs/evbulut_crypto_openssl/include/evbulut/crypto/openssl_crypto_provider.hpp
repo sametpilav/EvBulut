@@ -10,6 +10,10 @@ namespace evbulut::crypto {
 class OpenSslCryptoProvider final : public ICryptoProvider {
 public:
     OpenSslCryptoProvider() noexcept;
+    ~OpenSslCryptoProvider() override;
+
+    OpenSslCryptoProvider(const OpenSslCryptoProvider&) = delete;
+    OpenSslCryptoProvider& operator=(const OpenSslCryptoProvider&) = delete;
 
     [[nodiscard]] bool hasHardwareAesAcceleration() const noexcept override;
     [[nodiscard]] AeadCipherSuite preferredCipherSuite() const noexcept override;
@@ -55,6 +59,7 @@ public:
 
 private:
     bool hasHwAes_{false};
+    void* hkdfHandle_{nullptr}; // Cached immutable EVP_KDF* (opaque in public header)
 };
 
 } // namespace evbulut::crypto

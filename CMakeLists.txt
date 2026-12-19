@@ -14,6 +14,7 @@ option(EVBULUT_BUILD_QT "Build Qt 6.8 LTS facade and adapters" ON)
 option(EVBULUT_ENABLE_ZSTD "Build adaptive Zstd compression backend" ON)
 option(EVBULUT_BUILD_TESTS "Build unit and integration test suites" ON)
 option(EVBULUT_BUILD_BENCHMARKS "Build micro-benchmarks" ON)
+option(EVBULUT_BUILD_CLI "Build evbulut_cli diagnostic and transfer tool" ON)
 option(EVBULUT_BUILD_SHARED "Build libraries as shared libraries" OFF)
 option(EVBULUT_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
 option(EVBULUT_ENABLE_ASAN "Enable AddressSanitizer" OFF)
@@ -140,6 +141,10 @@ endif()
 # ---------------------------------------------------------------------------
 # Tests & Benchmarks
 # ---------------------------------------------------------------------------
+if(EVBULUT_BUILD_CLI AND EVBULUT_BUILD_QT AND TARGET evbulut::crypto_openssl)
+    add_subdirectory(apps/evbulut_cli)
+endif()
+
 if(EVBULUT_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)

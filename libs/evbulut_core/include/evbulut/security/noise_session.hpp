@@ -8,6 +8,7 @@
 #include "evbulut/security/replay_window.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -90,6 +91,8 @@ private:
     struct StreamState {
         std::uint64_t nextSendSeq{0};
         ReplayWindow replayWindow{};
+        std::optional<SecretBytes> cachedSendKey{};
+        std::optional<SecretBytes> cachedRecvKey{};
     };
 
     void mixTranscript(std::span<const std::uint8_t> data);

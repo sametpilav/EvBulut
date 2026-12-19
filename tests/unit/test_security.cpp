@@ -149,4 +149,20 @@ TEST(Security, StreamAttachTokenAndIdempotentRekeyToEpoch) {
     auto out = responder.open(StreamId{3}, seq, {}, ct.value());
     ASSERT_TRUE(out);
     EXPECT_EQ(out.value(), pt);
+
+    // Multiple consecutive frames reuse cached per-stream key cleanly
+    for (int i = 0; i < 16; ++i) {
+        const std::vector<std::uint8_t> msg = {static_cast<std::uint8_t>(i), 0xAAU, 0x55U};
+        SequenceNumber s{0};
+        auto c = initiator.seal(StreamId{3}, {}, msg, s);
+        ASSERT_TRUE(c);
+        auto d = responder.open(StreamId{3}, s, {}, c.value());
+        ASSERT_TRUE(d);
+        EXPECT_EQ(d.value(), msg);
+    }
+
+    // After rekeying to epoch 3, old epoch ciphertext must fail authentication
+    ASSERT_TRUE(initiator.rekeyToEpoch(3));
+    ASSERT_TRUE(responder.rekeyToEpoch(3));
+    EXPECT_FALSE(responder.open(StreamId{3}, SequenceNumber{999}, {}, ct.value()));
 }

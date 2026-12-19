@@ -63,7 +63,13 @@ Result<void> QtFileBlockStore::prepare(const std::string& transferId,
         }
     }
 
-    entries_[transferId] = Entry{finalPath, partPath, journalPath, totalBytes};
+    auto partHandle = std::make_unique<QFile>(QString::fromStdString(partPath.string()));
+    if (!partHandle->open(QIODevice::ReadWrite)) {
+        return Error::make(ErrorCategory::Io, ErrorCode::FileOpenFailed,
+                           partHandle->errorString().toStdString());
+    }
+
+    entries_[transferId] = Entry{finalPath, partPath, journalPath, totalBytes, std::move(partHandle)};
     return Result<void>::ok();
 }
 
@@ -80,20 +86,18 @@ Result<void> QtFileBlockStore::writeChunk(const std::string& transferId,
                            "Chunk write exceeds declared total file size");
     }
 
-    QFile file(QString::fromStdString(it->second.partPath.string()));
-    if (!file.open(QIODevice::ReadWrite)) {
+    QFile* file = it->second.openPartFile.get();
+    if (file == nullptr || !file->isOpen()) {
         return Error::make(ErrorCategory::Io, ErrorCode::FileOpenFailed,
-                           file.errorString().toStdString());
+                           "Staging file handle is not open");
     }
-    if (!file.seek(static_cast<qint64>(offset))) {
+    if (!file->seek(static_cast<qint64>(offset))) {
         return Error::make(ErrorCategory::Io, ErrorCode::FileWriteFailed,
-                           file.errorString().toStdString());
+                           file->errorString().toStdString());
     }
-    const qint64 written = file.write(
+    const qint64 written = file->write(
         reinterpret_cast<const char*>(data.data()),
         static_cast<qint64>(data.size()));
-    file.flush();
-    file.close();
 
     if (written != static_cast<qint64>(data.size())) {
         return Error::make(ErrorCategory::Io, ErrorCode::FileWriteFailed,
@@ -112,19 +116,18 @@ Result<std::vector<std::uint8_t>> QtFileBlockStore::readChunk(
                            "Transfer entry not prepared in block store");
     }
 
-    QFile file(QString::fromStdString(it->second.partPath.string()));
-    if (!file.open(QIODevice::ReadOnly)) {
+    QFile* file = it->second.openPartFile.get();
+    if (file == nullptr || !file->isOpen()) {
         return Error::make(ErrorCategory::Io, ErrorCode::FileReadFailed,
-                           file.errorString().toStdString());
+                           "Staging file handle is not open");
     }
-    if (!file.seek(static_cast<qint64>(offset))) {
+    if (!file->seek(static_cast<qint64>(offset))) {
         return Error::make(ErrorCategory::Io, ErrorCode::FileReadFailed,
-                           file.errorString().toStdString());
+                           file->errorString().toStdString());
     }
 
     std::vector<std::uint8_t> out(length);
-    const qint64 n = file.read(reinterpret_cast<char*>(out.data()), static_cast<qint64>(length));
-    file.close();
+    const qint64 n = file->read(reinterpret_cast<char*>(out.data()), static_cast<qint64>(length));
     if (n < 0) {
         return Error::make(ErrorCategory::Io, ErrorCode::FileReadFailed, "Read error");
     }
@@ -298,6 +301,12 @@ Result<void> QtFileBlockStore::commit(const std::string& transferId) {
                            "Transfer entry not found for commit");
     }
 
+    // Flush and close open staging handle BEFORE durable sync & atomic rename
+    if (it->second.openPartFile && it->second.openPartFile->isOpen()) {
+        it->second.openPartFile->flush();
+        it->second.openPartFile->close();
+    }
+
     auto replaceRes = platform_fs::atomicReplaceFile(it->second.partPath, it->second.finalPath);
     if (!replaceRes) {
         return replaceRes;
@@ -320,6 +329,9 @@ void QtFileBlockStore::abort(const std::string& transferId) {
     const auto it = entries_.find(transferId);
     if (it == entries_.end()) {
         return;
+    }
+    if (it->second.openPartFile && it->second.openPartFile->isOpen()) {
+        it->second.openPartFile->close();
     }
     std::error_code ec;
     std::filesystem::remove(it->second.partPath, ec);

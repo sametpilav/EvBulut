@@ -6,7 +6,10 @@
 #include "evbulut/protocol/manifest_codec.hpp"
 #include "evbulut/protocol/transfer_journal.hpp"
 
+#include <QFile>
+
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -60,6 +63,7 @@ private:
         std::filesystem::path partPath{};
         std::filesystem::path journalPath{};
         std::uint64_t totalBytes{0};
+        std::unique_ptr<QFile> openPartFile{};
     };
 
     [[nodiscard]] std::filesystem::path sidecarPath(const std::filesystem::path& finalPath,

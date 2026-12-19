@@ -440,11 +440,14 @@ Result<std::vector<std::uint8_t>> NoiseSession::seal(StreamId streamId,
     }
 
     const SequenceNumber seq{st.nextSendSeq++};
-    auto streamKey = deriveStreamKey(sendKey_, streamId);
-    if (!streamKey) {
-        return streamKey.error();
+    if (!st.cachedSendKey.has_value()) {
+        auto streamKey = deriveStreamKey(sendKey_, streamId);
+        if (!streamKey) {
+            return streamKey.error();
+        }
+        st.cachedSendKey.emplace(std::move(streamKey.value()));
     }
-    auto encRes = crypto_.aeadEncrypt(suite_, streamKey.value().span(), buildNonce(streamId, seq), aad, plaintext);
+    auto encRes = crypto_.aeadEncrypt(suite_, st.cachedSendKey->span(), buildNonce(streamId, seq), aad, plaintext);
     if (!encRes) {
         return encRes.error();
     }
@@ -464,11 +467,14 @@ Result<std::vector<std::uint8_t>> NoiseSession::open(StreamId streamId,
                            "Cannot decrypt before handshake completes");
     }
     auto& st = streams_[streamId.value];
-    auto streamKey = deriveStreamKey(recvKey_, streamId);
-    if (!streamKey) {
-        return streamKey.error();
+    if (!st.cachedRecvKey.has_value()) {
+        auto streamKey = deriveStreamKey(recvKey_, streamId);
+        if (!streamKey) {
+            return streamKey.error();
+        }
+        st.cachedRecvKey.emplace(std::move(streamKey.value()));
     }
-    auto decRes = crypto_.aeadDecrypt(suite_, streamKey.value().span(), buildNonce(streamId, sequence), aad, ciphertextAndTag);
+    auto decRes = crypto_.aeadDecrypt(suite_, st.cachedRecvKey->span(), buildNonce(streamId, sequence), aad, ciphertextAndTag);
     if (!decRes) {
         return decRes.error();
     }

@@ -87,7 +87,15 @@ const EVP_CIPHER* cipherForSuite(AeadCipherSuite suite) noexcept {
 } // namespace
 
 OpenSslCryptoProvider::OpenSslCryptoProvider() noexcept
-    : hasHwAes_(detectHardwareAes()) {}
+    : hasHwAes_(detectHardwareAes()),
+      hkdfHandle_(EVP_KDF_fetch(nullptr, "HKDF", nullptr)) {}
+
+OpenSslCryptoProvider::~OpenSslCryptoProvider() {
+    if (hkdfHandle_ != nullptr) {
+        EVP_KDF_free(static_cast<EVP_KDF*>(hkdfHandle_));
+        hkdfHandle_ = nullptr;
+    }
+}
 
 bool OpenSslCryptoProvider::hasHardwareAesAcceleration() const noexcept {
     return hasHwAes_;
@@ -150,12 +158,12 @@ Result<SecretBytes> OpenSslCryptoProvider::hkdfSha256(std::span<const std::uint8
                                                       std::span<const std::uint8_t> salt,
                                                       std::span<const std::uint8_t> info,
                                                       std::size_t outputBytes) const {
-    EvpKdfPtr kdf(EVP_KDF_fetch(nullptr, "HKDF", nullptr), &EVP_KDF_free);
-    if (!kdf) {
+    auto* kdf = static_cast<EVP_KDF*>(hkdfHandle_);
+    if (kdf == nullptr) {
         return Error::make(ErrorCategory::Crypto, ErrorCode::CryptoBackendFailure,
-                           "Failed to fetch OpenSSL HKDF");
+                           "OpenSSL HKDF handle unavailable");
     }
-    EvpKdfCtxPtr ctx(EVP_KDF_CTX_new(kdf.get()), &EVP_KDF_CTX_free);
+    EvpKdfCtxPtr ctx(EVP_KDF_CTX_new(kdf), &EVP_KDF_CTX_free);
     if (!ctx) {
         return Error::make(ErrorCategory::Crypto, ErrorCode::CryptoBackendFailure,
                            "Failed to allocate HKDF context");
@@ -328,9 +336,13 @@ Result<std::vector<std::uint8_t>> OpenSslCryptoProvider::aeadEncrypt(
                            "Unknown AEAD cipher suite");
     }
 
-    EvpCipherCtxPtr ctx(EVP_CIPHER_CTX_new(), &EVP_CIPHER_CTX_free);
-    if (!ctx ||
-        EVP_EncryptInit_ex(ctx.get(), cipher, nullptr, nullptr, nullptr) != 1 ||
+    thread_local EvpCipherCtxPtr ctx(EVP_CIPHER_CTX_new(), &EVP_CIPHER_CTX_free);
+    if (!ctx) {
+        return Error::make(ErrorCategory::Crypto, ErrorCode::CryptoBackendFailure,
+                           "Failed to allocate thread-local AEAD encrypt context");
+    }
+    EVP_CIPHER_CTX_reset(ctx.get());
+    if (EVP_EncryptInit_ex(ctx.get(), cipher, nullptr, nullptr, nullptr) != 1 ||
         EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_AEAD_SET_IVLEN,
                             static_cast<int>(nonce.size()), nullptr) != 1 ||
         EVP_EncryptInit_ex(ctx.get(), nullptr, nullptr, key.data(), nonce.data()) != 1) {
@@ -395,9 +407,13 @@ Result<std::vector<std::uint8_t>> OpenSslCryptoProvider::aeadDecrypt(
     const std::size_t ctLen = ciphertextAndTag.size() - CryptoConstants::kAeadTagBytes;
     const std::uint8_t* tagPtr = ciphertextAndTag.data() + ctLen;
 
-    EvpCipherCtxPtr ctx(EVP_CIPHER_CTX_new(), &EVP_CIPHER_CTX_free);
-    if (!ctx ||
-        EVP_DecryptInit_ex(ctx.get(), cipher, nullptr, nullptr, nullptr) != 1 ||
+    thread_local EvpCipherCtxPtr ctx(EVP_CIPHER_CTX_new(), &EVP_CIPHER_CTX_free);
+    if (!ctx) {
+        return Error::make(ErrorCategory::Crypto, ErrorCode::CryptoBackendFailure,
+                           "Failed to allocate thread-local AEAD decrypt context");
+    }
+    EVP_CIPHER_CTX_reset(ctx.get());
+    if (EVP_DecryptInit_ex(ctx.get(), cipher, nullptr, nullptr, nullptr) != 1 ||
         EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_AEAD_SET_IVLEN,
                             static_cast<int>(nonce.size()), nullptr) != 1 ||
         EVP_DecryptInit_ex(ctx.get(), nullptr, nullptr, key.data(), nonce.data()) != 1) {
